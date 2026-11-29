@@ -18,6 +18,8 @@ import doctor_m.stp.StpPackets;
 import mosslib.api.ClientHandlers;
 import mosslib.core.bedrock.BedrockCache;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderers;
 
@@ -43,17 +45,18 @@ public class DOCTOR_MClient implements ClientModInitializer {
         BlockEntityRenderers.register(DMBlockEntities.TARDIS_CONSOLE, TardisConsoleRenderer::new);
 
         ClientHandlers.handle(StpPackets.PREPARE_S2C, StpClientState::onPrepare);
+        ClientHandlers.handle(StpPackets.ENTITIES_S2C, StpClientState::onEntitySnapshot);
         ClientHandlers.handle(StpPackets.CHUNK_S2C,    StpClientState::onChunkData);
 
         // 区块写入节流：把一次维度切换涌来的几百个区块摊到多帧上写。
-        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK
+        ClientTickEvents.END_CLIENT_TICK
                 .register(client -> StpClientState.tick());
 
         // 控件动画索引：每 tick 重建一次，避免每帧遍历全世界实体。
-        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK
+        ClientTickEvents.END_CLIENT_TICK
                 .register(client -> ConsoleAnimationController.tick(client));
 
-        net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT.register(
+        ClientPlayConnectionEvents.DISCONNECT.register(
                 (handler, client) -> StpClientState.clear());
 	}
 }

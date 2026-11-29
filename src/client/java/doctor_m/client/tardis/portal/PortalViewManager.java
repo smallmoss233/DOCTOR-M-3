@@ -512,6 +512,12 @@ public final class PortalViewManager {
 
         GpuBufferSlice projectionSlice = portalProjectionBuffer.getBuffer(frustum.projectionMatrix);
 
+        for (RenderType rt : entry.mesh.typeQuads().keySet()) {
+            if (RenderSystem.getCompiledPipeline(rt.pipeline()) != null) {
+                rt.prepare();
+            }
+        }
+
         try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
                 RenderPassDescriptor.builder(() -> "Tardis Portal Offscreen")
                         .withColorAttachment(target.getColorTextureView(),
@@ -519,10 +525,6 @@ public final class PortalViewManager {
                         .withDepthAttachment(target.getDepthTextureView(), OptionalDouble.of(0.0))
                         .build())) {
 
-            // 关卡光照方向必须本 pass 显式设置：offscreen 在帧首执行，vanilla 要到
-            // solid pass 才 setupFor(LEVEL)，届时 Lighting 为 null/残留 → entity 管线
-            // 的 cardinal lighting 按零方向计算 → 内容恒 40% 亮度（发黑 bug 的根因）。
-            // vanilla 随后按同值重设，无全局副作用。
             Minecraft.getInstance().gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
 
             RenderSystem.bindDefaultUniforms(pass);

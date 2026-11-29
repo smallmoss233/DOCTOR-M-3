@@ -1,7 +1,9 @@
 package doctor_m.client.tardis.portal;
 
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import doctor_m.client.stp.StpClientState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.model.Model;
@@ -17,6 +19,8 @@ import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
 import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
+import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
+import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
 import net.minecraft.client.renderer.gizmos.DrawableGizmoPrimitives;
@@ -24,16 +28,20 @@ import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.texture.UvMapping;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.client.resources.model.geometry.ItemQuads;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.joml.Quaternionf;
@@ -46,30 +54,34 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 扫描 prepared level 中锚点周围半径内的方块，烘焙为 PortalMesh。
- * 用 ModelBlockRenderer.tesselateBlock，光照/AO/颜色由 level 自动提供。
- * 直接以 ClientLevel 作为 BlockAndTintGetter，方块坐标传绝对坐标。
+ * 扫描 prepared level 中锚点周围半径内的方块与实体，烘焙为 PortalMesh。
+ * 方块用 ModelBlockRenderer.tesselateBlock，光照/AO/颜色由 level 自动提供；
+ * 直接以 ClientLevel 作为 BlockAndTintGetter，坐标传绝对坐标。
  *
  * <p>除方块模型外，还烘焙半径内所有 BlockEntity 的 BER 输出（箱子/告示牌/床/钟/
- * 头颅/潜影盒/附魔台书本、基岩模型类自定义 BER 等）——通过 {@link PortalBeCollector}
- * 翻译 26.3 的 SubmitNodeCollector 提交接口：submitModel → setupAnim +
- * renderToBuffer 直捕顶点（含 uvMapping 重映射包装），submitCustomGeometry →
- * 直接喂给顶点拦截器。BER 输出按<b>提交时的 RenderType 实例</b>分组捕获
- * （{@code typeQuads}）：entity 系 RT 归各自纹理 sheet 组，cutoutMovingBlock /
- * translucentMovingBlock 等 block-atlas RT 归 block 管线组——PortalViewManager
- * 渲染时按组绑定 RT 自己的管线与 prepare() 纹理集，管线·图集·顶点格式与
- * vanilla 完全一致；地形方块进 blockQuads（BLOCK / block atlas / CUTOUT_BLOCK）。
+ * 头颅/潜影盒、基岩模型类自定义 BER 等）与全部非玩家实体的渲染输出（坐垫/盔甲架/
+ * 猫/画/掉落物/村民等）——均通过 {@link PortalBeCollector} 翻译 26.3 的
+ * SubmitNodeCollector 提交接口：submitModel → setupAnim + renderToBuffer 直捕顶点
+ * （含 uvMapping 重映射包装），submitCustomGeometry → 直接喂给顶点拦截器，
+ * submitItem → 逐 BakedQuad 经 putBakedQuad 捕获。所有输出按<b>提交时的
+ * RenderType 实例</b>分组捕获（{@code typeQuads}）：entity 系 RT 归各自纹理 sheet 组，
+ * cutoutMovingBlock / translucentMovingBlock 等 block-atlas RT 归 block 管线组
+ * ——PortalViewManager 渲染时按组绑定 RT 自己的管线与 prepare() 纹理集，
+ * 管线·图集·顶点格式与 vanilla 完全一致；地形方块进 blockQuads
+ * （BLOCK / block atlas / CUTOUT_BLOCK）。
  *
- * <p>注意：BER 烘焙是<b>快照</b>——告示牌文字变化、箱子开合、控制台动画相位
- * 要等下次 mesh 重烘才反映；submitText / submitBlockModel / submitItem 当前
- * no-op，告示牌无字、旗帜与物品展示框内容缺失，属已知取舍。
+ * <p>实体数据源：{@link StpClientState#injectedEntities()}——注入时自记的权威
+ * 列表，绕开实体管理器的 chunk 可见性门控（prepared level 休眠永不 tick，
+ * entitiesForRendering 依赖的 pending 队列不会推进，被 defer 的实体永不转正）。
  *
- * <p>合并自原 PortalMesher + PortalVertexCollector 两个顶层文件 ——
- * Collector 是 Mesher 的专属实现细节，没有第二个调用方，顺势从
- * public 顶层类收紧为 private 嵌套类。
+ * <p>注意：烘焙是<b>快照</b>——告示牌文字变化、箱子开合、控制台动画相位、
+ * 实体姿势都要等下次 mesh 重烘才反映；submitText / submitBlockModel 当前
+ * no-op，告示牌无字、旗帜缺失，属已知取舍；submitItem 已实现但缺附魔光泽
+ * （留 v1.3）。
  *
  * <p>对外 API：仅 {@link #build(ClientLevel, BlockPos)}。
  */
@@ -81,14 +93,16 @@ public final class PortalMesher {
     private static final int SCAN_RADIUS = 16;
 
     /**
-     * 已报告过烘焙失败的坐标——每个坏方块/坏 BE 终身只报一次，
-     * chunk revision 反复重烘不会重复刷屏。只有真正烘焙失败的才进，
-     * 正常存档里通常为空或个位数条目，无需清理逻辑。
+     * 已报告过烘焙失败的坐标——每个坏方块/坏 BE 终身只报一次，chunk revision
+     * 反复重烘不会重复刷屏。正常存档里通常为空或个位数条目，无需清理逻辑。
      */
     private static final Set<BlockPos> REPORTED_BAKE_FAILURES = ConcurrentHashMap.newKeySet();
 
+    /** 已报告过烘焙失败的实体 UUID——实体每帧都在动，按坐标去重会随移动重复报。 */
+    private static final Set<UUID> REPORTED_ENTITY_FAILURES = ConcurrentHashMap.newKeySet();
+
     /**
-     * BER 提交翻译器。烘焙在主线程执行（renderOffscreenPass 内），
+     * BER/实体提交翻译器。烘焙在主线程执行（renderOffscreenPass 内），
      * 单例 + begin() 换靶是安全的。
      */
     private static final PortalBeCollector BE_COLLECTOR = new PortalBeCollector();
@@ -99,10 +113,8 @@ public final class PortalMesher {
         Minecraft mc = Minecraft.getInstance();
         BlockStateModelSet modelSet = mc.getModelManager().getBlockStateModelSet();
         ModelBlockRenderer renderer = new ModelBlockRenderer(true, true, mc.getBlockColors());
-
         Collector collector = new Collector();
-        BlockQuadOutput output = (x, y, z, quad, instance) ->
-                collector.putBlockBakedQuad(x, y, z, quad, instance);
+        BlockQuadOutput output = (x, y, z, quad, instance) -> collector.putBlockBakedQuad(x, y, z, quad, instance);
 
         int minX = anchor.getX() - SCAN_RADIUS;
         int minY = anchor.getY() - SCAN_RADIUS;
@@ -115,7 +127,6 @@ public final class PortalMesher {
         // 逐方块调用 getBlockState 会把 49³ ≈ 11.7 万次查表全走一遍。
         int minSectionY = Math.max(level.getMinSectionY(), minY >> 4);
         int maxSectionY = Math.min(level.getMaxSectionY(), maxY >> 4);
-
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
         for (int cx = minX >> 4; cx <= maxX >> 4; cx++) {
@@ -130,7 +141,6 @@ public final class PortalMesher {
                 for (int sy = minSectionY; sy <= maxSectionY; sy++) {
                     LevelChunkSection section = chunk.getSection(chunk.getSectionIndexFromSectionY(sy));
                     if (section == null || section.hasOnlyAir()) continue;
-
                     int yBase = sy << 4;
                     int y0 = Math.max(yBase, minY);
                     int y1 = Math.min(yBase + 15, maxY);
@@ -142,7 +152,6 @@ public final class PortalMesher {
                                 BlockState state = level.getBlockState(cursor);
                                 if (state.isAir()) continue;
                                 if (state.getRenderShape() != RenderShape.MODEL) continue;
-
                                 // 只有真正要烘焙的方块才需要不可变坐标
                                 BlockPos pos = cursor.immutable();
                                 BlockStateModel model = modelSet.get(state);
@@ -167,8 +176,11 @@ public final class PortalMesher {
 
         // BER 内容：方块模型之后再烘，Collector 按 RenderType 分组捕获
         bakeBlockEntities(level, anchor, collector);
-        Map<RenderType, List<PortalMesh.Quad>> typeQuads = collector.drainTypeQuads();
 
+        // 实体内容（v1.2）：坐垫/盔甲架/猫/画/掉落物/村民等，静态快照
+        bakeEntities(level, anchor, collector);
+
+        Map<RenderType, List<PortalMesh.Quad>> typeQuads = collector.drainTypeQuads();
         return new PortalMesh(blockQuads, typeQuads);
     }
 
@@ -215,8 +227,7 @@ public final class PortalMesher {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void bakeOneBlockEntity(BlockEntityRenderDispatcher dispatcher, BlockEntity be,
-                                           Vec3 extractCameraPos, CameraRenderState camera,
-                                           Collector collector) {
+                                           Vec3 extractCameraPos, CameraRenderState camera, Collector collector) {
         // raw 类型绕开 26.3 泛型签名的两段式 <T, S>——烘焙逻辑只关心行为
         BlockEntityRenderer renderer = dispatcher.getRenderer(be);
         if (renderer == null) return;
@@ -227,7 +238,6 @@ public final class PortalMesher {
             renderer.extractRenderState(be, state, 0f, extractCameraPos, null);
 
             BE_COLLECTOR.begin(collector);
-
             // 根变换 = 平移到方块原点（绝对世界坐标）；BER 内部的 push/scale/rotate
             // 叠加在其上，最终顶点与 vanilla 渲染结果一致，只是不做相机减法。
             // 分组目标由 PortalBeCollector 在每次 submit 时按 RenderType 标记。
@@ -248,27 +258,97 @@ public final class PortalMesher {
     }
 
     // =========================================================================
-    // 内部：BER 提交翻译器（SubmitNodeCollector → 顶点直捕）
+    // 内部：实体烘焙（v1.2 静态快照）
     // =========================================================================
 
     /**
-     * 26.3 的 BER 通过 SubmitNodeCollector 提交渲染内容，由引擎后续按
-     * RenderType 分发。本类截获提交并直接翻译成顶点捕获：
+     * 遍历 prepared level 的已注入实体，AABB 过滤后逐个烘焙。
+     *
+     * <p>数据源刻意用 {@link StpClientState#injectedEntities()}（注入时自记的
+     * 权威列表），不走 {@code level.entitiesForRendering()}：后者受实体管理器
+     * chunk 状态门控，状态提升由 tick() 驱动的队列推进，而 prepared level
+     * 休眠永不 tick——被 defer 的实体永不转正（概率性"实体不渲染"的客户端
+     * 侧根因）。服务端空快照（实体全撤走）经同一通道返回空列表，正确清空。
+     *
+     * <p>v1.2 取舍：Player 跳过（AvatarRenderer 的 extract 路径特殊，留后续）；
+     * 拴绳/名牌/阴影由 Collector 的 no-op 路径自然消失；实体姿势为烘焙时刻快照。
+     */
+    private static void bakeEntities(ClientLevel level, BlockPos anchor, Collector collector) {
+        Minecraft mc = Minecraft.getInstance();
+        EntityRenderDispatcher dispatcher = mc.getEntityRenderDispatcher();
+        CameraRenderState camera = mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState;
+
+        // +1：实体的包围盒可超出其原点方块一格（矿车/大型生物），扫到边界
+        AABB scanBox = new AABB(
+                anchor.getX() - SCAN_RADIUS,
+                anchor.getY() - SCAN_RADIUS,
+                anchor.getZ() - SCAN_RADIUS,
+                anchor.getX() + SCAN_RADIUS + 1,
+                anchor.getY() + SCAN_RADIUS + 1,
+                anchor.getZ() + SCAN_RADIUS + 1);
+
+        for (Entity e : StpClientState.injectedEntities()) {
+            if (e.isRemoved() || e instanceof Player) continue;
+            if (!e.getBoundingBox().intersects(scanBox)) continue;
+            bakeOneEntity(dispatcher, e, camera, collector);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void bakeOneEntity(EntityRenderDispatcher dispatcher, Entity e,
+                                      CameraRenderState camera, Collector collector) {
+        EntityRenderer renderer = dispatcher.getRenderer(e);
+        if (renderer == null) return;
+
+        try {
+            // extractEntity = createRenderState + extractRenderState 的一步式包装，
+            // 不依赖 dispatcher.camera；partialTick 0f = 烘焙时刻静态快照
+            EntityRenderState state = dispatcher.extractEntity(e, 0f);
+
+            BE_COLLECTOR.begin(collector);
+            // 根变换 = 平移到实体绝对世界坐标（与 BER 的 blockPos 平移同构，
+            // 不做相机减法——虚拟相机由 PortalCamera 持有）。
+            // 注意：billboard 类实体（经验球等）会朝向真实相机而非虚拟相机，
+            // v1.2 接受此偏差；TARDIS 内饰以模型类实体为主。
+            PoseStack pose = new PoseStack();
+            pose.translate(e.getX(), e.getY(), e.getZ());
+            renderer.submit(state, pose, BE_COLLECTOR, camera);
+
+            // flush 最后一个分组，保证实体边界处 quad 划分干净
+            collector.markBlockMode();
+        } catch (Exception ex) {
+            // 实体会移动，按 UUID 去重而非坐标
+            if (REPORTED_ENTITY_FAILURES.add(e.getUUID())) {
+                LOGGER.error("Portal mesh: failed to bake entity {} at {}",
+                        e.getType(), e.blockPosition(), ex);
+            }
+        }
+    }
+
+    // =========================================================================
+    // 内部：提交翻译器（SubmitNodeCollector → 顶点直捕）
+    // =========================================================================
+
+    /**
+     * 26.3 的 BER/实体渲染通过 SubmitNodeCollector 提交渲染内容，由引擎后续
+     * 按 RenderType 分发。本类截获提交并直接翻译成顶点捕获：
      *
      * <ul>
      * <li>{@code submitModel} —— 调 setupAnim 后 renderToBuffer 直捕（绝大多数
-     * vanilla/mod BER 走这里：箱子、床、钟、头颅、潜影盒、附魔台书本…）；
-     * 按 renderType 分组捕获——entity RT 归各自 sheet 组，cutoutMovingBlock
-     * 等 block-atlas RT 归 block 管线组（基岩模型类 BER 的 UV 本就是最终
-     * atlas 坐标，回到 block 组即纹理正确）；</li>
+     * vanilla/mod BER 与模型类实体走这里：箱子、床、钟、头颅、潜影盒、
+     * 坐垫、盔甲架…）；按 renderType 分组捕获——entity RT 归各自 sheet 组，
+     * cutoutMovingBlock 等 block-atlas RT 归 block 管线组（基岩模型类 BER 的
+     * UV 本就是最终 atlas 坐标，回到 block 组即纹理正确）；</li>
      * <li>{@code submitCustomGeometry} —— 把拦截器作为 VertexConsumer 直接交给
      * 回调，同样按 renderType 分组（信标光柱、mosslib 基岩模型等）；</li>
-     * <li>其余（阴影/名牌/火焰/拴绳/裂纹/物品/gizmo/粒子组）对静态烘焙无意义，no-op。</li>
+     * <li>{@code submitItem} —— 逐 BakedQuad 经 putBakedQuad 捕获（掉落物、
+     * 物品展示框内容、盔甲架装备），按 quad.materialInfo().itemRenderType()
+     * 自路由分组；附魔光泽暂不做；</li>
+     * <li>其余（阴影/名牌/火焰/拴绳/裂纹/gizmo/粒子组）对静态烘焙无意义，no-op。</li>
      * </ul>
      *
      * <p>已知取舍：submitText no-op → 告示牌只有木牌没字；
-     * submitBlockModel no-op → 旗帜（block-model 渲染）缺失；
-     * submitItem no-op → 物品展示框内容缺失。均为后续增量项。
+     * submitBlockModel no-op → 旗帜（block-model 渲染）缺失。
      *
      * <p>若编译报"未实现抽象方法"，多半来自 Fabric 的两个父接口
      * （FabricOrderedSubmitNodeCollector）——按报错补 no-op 即可。
@@ -294,8 +374,10 @@ public final class PortalMesher {
             try {
                 model.setupAnim(state);
                 int color = tintedColor == -1 ? 0xFFFFFFFF : tintedColor;
+
                 // 按 RT 分组：entity RT → 各自 sheet 组；cutoutMovingBlock → block 管线组
                 target.markGroupMode(renderType);
+
                 // uvMapping：BER 模型 UV 是模型局部坐标（0..1 相对单张 sprite），
                 // 引擎渲染时经它重映射到 atlas 内 sprite 位置（旧版 Material.buffer()
                 // 包装器的继任者）。wrap 返回 SpriteCoordinateExpander：
@@ -322,6 +404,45 @@ public final class PortalMesher {
             }
         }
 
+        @Override
+        public void submitItem(PoseStack poseStack, ItemDisplayContext displayContext,
+                               int lightCoords, int overlayCoords, int outlineColor,
+                               int[] tintLayers, ItemQuads quads, ItemStackRenderState.FoilType foilType) {
+            if (target == null || quads.all().isEmpty()) return;
+            PoseStack.Pose pose = poseStack.last();
+            try {
+                // 附魔光泽（foilType）暂不做：需 putBakedQuadWithGlint + glint RT 组，留 v1.3
+                for (BakedQuad quad : quads.all()) {
+                    var mat = quad.materialInfo();
+                    RenderType rt = mat.itemRenderType();
+                    if (rt == null) continue;
+
+                    // 一个 ItemQuads 组可能混 solid/translucent 两类 RT，按 quad 自路由
+                    target.markGroupMode(rt);
+
+                    // QuadInstance 默认 color=-1（白）、overlay=NO_OVERLAY，补 light/tint 即可
+                    QuadInstance instance = new QuadInstance();
+                    instance.setLightCoords(lightCoords);
+                    instance.setOverlayCoords(overlayCoords);
+
+                    // tint：tintIndex 索引 tintLayers；-1 / 越界 / -1 颜色 = 不染色
+                    int tintIndex = mat.tintIndex();
+                    if (tintLayers != null && tintIndex >= 0 && tintIndex < tintLayers.length) {
+                        int tint = tintLayers[tintIndex];
+                        if (tint != -1) {
+                            instance.multiplyColor(tint);
+                        }
+                    }
+
+                    // putBakedQuad：Pose 变换 position/normal，UVPair.unpackU/V 解包 UV，
+                    // 自动应用 mat.lightEmission 到 packed light
+                    target.putBakedQuad(pose, quad, instance);
+                }
+            } catch (Exception e) {
+                target.abortPending();
+            }
+        }
+
         // ===== 以下对静态烘焙无意义，全部 no-op =====
 
         @Override
@@ -330,8 +451,7 @@ public final class PortalMesher {
 
         @Override
         public void submitNameTag(PoseStack poseStack, @Nullable Vec3 nameTagAttachment, int offset,
-                                  Component name, boolean seeThrough, int lightCoords,
-                                  CameraRenderState camera) { }
+                                  Component name, boolean seeThrough, int lightCoords, CameraRenderState camera) { }
 
         @Override
         public void submitText(PoseStack poseStack, float x, float y, FormattedCharSequence string,
@@ -372,11 +492,6 @@ public final class PortalMesher {
                                        int color, float width, boolean afterTerrain) { }
 
         @Override
-        public void submitItem(PoseStack poseStack, ItemDisplayContext displayContext, int lightCoords,
-                               int overlayCoords, int outlineColor, int[] tintLayers,
-                               ItemQuads quads, ItemStackRenderState.FoilType foilType) { }
-
-        @Override
         public void submitQuadParticleGroup(
                 net.minecraft.client.renderer.state.level.QuadParticleRenderState particles) { }
 
@@ -411,6 +526,10 @@ public final class PortalMesher {
 
         private List<PortalMesh.Vertex> active = blockCaptured;
 
+        // ===== 挂起顶点状态 =====
+        // addVertex 拦截路径：先缓存坐标（hasVertex=true），随后的 setColor/setUv/
+        // setLight/setNormal 链式填充；flush() 在下一个 addVertex、模式切换或
+        // drain 时落盘。初值与 flush()/abortPending() 的重置值保持一致。
         private float x, y, z;
         private int color = 0xFFFFFFFF;
         private float u, v;
@@ -418,7 +537,6 @@ public final class PortalMesher {
         private int overlay;
         private float nx = 0f, ny = 1f, nz = 0f;
         private boolean hasVertex;
-
 
         /** 后续顶点进入指定 RenderType 的分组（先 flush 保证分组边界干净）。 */
         void markGroupMode(RenderType rt) {
@@ -435,7 +553,9 @@ public final class PortalMesher {
         @Override
         public VertexConsumer addVertex(float x, float y, float z) {
             flush();
-            this.x = x; this.y = y; this.z = z;
+            this.x = x;
+            this.y = y;
+            this.z = z;
             this.hasVertex = true;
             return this;
         }
@@ -461,12 +581,15 @@ public final class PortalMesher {
 
         @Override
         public VertexConsumer setUv(float u, float v) {
-            this.u = u; this.v = v;
+            this.u = u;
+            this.v = v;
             return this;
         }
 
         @Override
-        public VertexConsumer setUv1(int u, int v) { return this; }
+        public VertexConsumer setUv1(int u, int v) {
+            return this;
+        }
 
         @Override
         public VertexConsumer setOverlay(int packedOverlay) {
@@ -481,7 +604,9 @@ public final class PortalMesher {
         }
 
         @Override
-        public VertexConsumer setUv3(float u, float v) { return this; }
+        public VertexConsumer setUv3(float u, float v) {
+            return this;
+        }
 
         @Override
         public VertexConsumer setLight(int packedLight) {
@@ -491,22 +616,29 @@ public final class PortalMesher {
 
         @Override
         public VertexConsumer setNormal(float nx, float ny, float nz) {
-            this.nx = nx; this.ny = ny; this.nz = nz;
+            this.nx = nx;
+            this.ny = ny;
+            this.nz = nz;
             return this;
         }
 
         @Override
-        public VertexConsumer setLineWidth(float width) { return this; }
+        public VertexConsumer setLineWidth(float width) {
+            return this;
+        }
 
         private void flush() {
             if (hasVertex) {
                 active.add(new PortalMesh.Vertex(x, y, z, color, u, v, light, overlay, nx, ny, nz));
                 hasVertex = false;
                 color = 0xFFFFFFFF;
-                u = 0; v = 0;
+                u = 0;
+                v = 0;
                 light = 0;
                 overlay = 0;
-                nx = 0; ny = 1; nz = 0;
+                nx = 0;
+                ny = 1;
+                nz = 0;
             }
         }
 
@@ -519,10 +651,13 @@ public final class PortalMesher {
             if (hasVertex) {
                 hasVertex = false;
                 color = 0xFFFFFFFF;
-                u = 0; v = 0;
+                u = 0;
+                v = 0;
                 light = 0;
                 overlay = 0;
-                nx = 0; ny = 1; nz = 0;
+                nx = 0;
+                ny = 1;
+                nz = 0;
             }
         }
 
@@ -548,8 +683,7 @@ public final class PortalMesher {
             List<PortalMesh.Quad> quads = new ArrayList<>(verts.size() / 4);
             for (int i = 0; i + 3 < verts.size(); i += 4) {
                 quads.add(new PortalMesh.Quad(
-                        verts.get(i), verts.get(i + 1),
-                        verts.get(i + 2), verts.get(i + 3)));
+                        verts.get(i), verts.get(i + 1), verts.get(i + 2), verts.get(i + 3)));
             }
             verts.clear();
             return quads;
