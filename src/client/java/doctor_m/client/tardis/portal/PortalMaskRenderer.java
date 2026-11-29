@@ -103,7 +103,6 @@ public class PortalMaskRenderer {
             try {
                 buffer.close();
             } catch (Exception ignored) {
-                // 设备销毁过程中关闭失败无补救意义
             }
             buffer = null;
         }
