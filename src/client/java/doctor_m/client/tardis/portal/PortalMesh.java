@@ -1,8 +1,10 @@
 package doctor_m.client.tardis.portal;
 
+import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.world.phys.AABB;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * 烘焙网格数据域：单顶点 + 四边形 + 缓存网格。
@@ -10,13 +12,17 @@ import java.util.List;
  * <p>合并自原 PortalVertex / PortalQuad / PortalMesh 三个顶层文件 ——
  * Vertex 和 Quad 是数据原子，Mesh 是聚合容器，三者同属一个抽象域。
  *
- * <p>quad 分两组，纹理集与顶点格式不同，渲染时必须各用各的 VBO / 管线 / Sampler0，
- * 绝不能混进同一个 VBO：
+ * <p>顶点分两大类捕获，渲染时绝不能混进同一个 VBO：
  * <ul>
- * <li>{@link #blockQuads} —— 方块模型：{@code DefaultVertexFormat.BLOCK} +
- * block atlas + CUTOUT_BLOCK 管线；</li>
- * <li>{@link #berQuads} —— BER 内容（箱子/告示牌/床/钟/头颅等的 BlockEntityRenderer 输出）：
- * {@code DefaultVertexFormat.NEW_ENTITY} + entity atlas + entity 管线。</li>
+ * <li>{@link #blockQuads} —— 地形方块模型（chunk 热路径，无 RenderType 概念），
+ * 固定走 CUTOUT_BLOCK 管线 + block atlas + {@code DefaultVertexFormat.BLOCK}；</li>
+ * <li>{@link #typeQuads} —— BER 输出，按提交时的 {@link RenderType} 实例分组。
+ * 每组渲染时使用 RT 自己的 pipeline() / format() / prepare() 纹理集
+ * （Sampler0 图集 / Sampler1 overlay / Sampler2 lightmap），管线·图集·
+ * 顶点格式三要素与 vanilla 一致：entity 系 RT 归各自纹理 sheet，
+ * cutoutMovingBlock / translucentMovingBlock 等归 block 管线 + block atlas
+ * （基岩模型类 BER 的 UV 本就是最终 atlas 坐标），淡出半透明由
+ * TRANSLUCENT_BLOCK 的混合状态真实生效。</li>
  * </ul>
  *
  * <p>对外引用变化（Java 16+ 嵌套 record 隐式 static，用法与顶层类一致）：
@@ -30,8 +36,8 @@ public final class PortalMesh {
     /**
      * 单个顶点：世界坐标 + 颜色 + UV + packed light + overlay + 法线。（原 PortalVertex）
      *
-     * <p>overlay 字段是为 BER 烘焙加的：NEW_ENTITY 顶点格式必须携带 overlay
-     * 分量（模型/实体渲染的 UV1 通道）。方块 quad 里它恒为 NO_OVERLAY，
+     * <p>overlay 字段是模型/实体渲染的 UV1 通道：BLOCK 格式的构建器会静默忽略它
+     * （地形路径已验证），ENTITY 格式按捕获原值写入。方块 quad 里恒为 NO_OVERLAY，
      * BER quad 里由 submitModel 的 overlayCoords 原样捕获。
      */
     public record Vertex(
@@ -67,17 +73,17 @@ public final class PortalMesh {
     public record Quad(Vertex a, Vertex b, Vertex c, Vertex d) { }
 
     private final List<Quad> blockQuads;
-    private final List<Quad> berQuads;
+    private final Map<RenderType, List<Quad>> typeQuads;
     private final AABB bounds;
 
-    public PortalMesh(List<Quad> blockQuads, List<Quad> berQuads) {
+    public PortalMesh(List<Quad> blockQuads, Map<RenderType, List<Quad>> typeQuads) {
         this.blockQuads = List.copyOf(blockQuads);
-        this.berQuads = List.copyOf(berQuads);
-        this.bounds = computeBounds(this.blockQuads, this.berQuads);
+        this.typeQuads = Map.copyOf(typeQuads);
+        this.bounds = computeBounds(this.blockQuads, this.typeQuads);
     }
 
-    private static AABB computeBounds(List<Quad> blockQuads, List<Quad> berQuads) {
-        if (blockQuads.isEmpty() && berQuads.isEmpty()) return new AABB(0, 0, 0, 0, 0, 0);
+    private static AABB computeBounds(List<Quad> blockQuads, Map<RenderType, List<Quad>> typeQuads) {
+        if (blockQuads.isEmpty() && typeQuads.isEmpty()) return new AABB(0, 0, 0, 0, 0, 0);
         // b = {minX, minY, minZ, maxX, maxY, maxZ}
         double[] b = {
                 Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE,
@@ -89,11 +95,13 @@ public final class PortalMesh {
             include(b, q.c());
             include(b, q.d());
         }
-        for (Quad q : berQuads) {
-            include(b, q.a());
-            include(b, q.b());
-            include(b, q.c());
-            include(b, q.d());
+        for (List<Quad> quads : typeQuads.values()) {
+            for (Quad q : quads) {
+                include(b, q.a());
+                include(b, q.b());
+                include(b, q.c());
+                include(b, q.d());
+            }
         }
         return new AABB(b[0], b[1], b[2], b[3], b[4], b[5]);
     }
@@ -107,13 +115,13 @@ public final class PortalMesh {
         if (v.z() > b[5]) b[5] = v.z();
     }
 
-    /** 方块模型 quad（BLOCK 格式 / block atlas）。 */
+    /** 地形方块 quad（BLOCK 格式 / block atlas / CUTOUT_BLOCK 管线）。 */
     public List<Quad> blockQuads() { return blockQuads; }
 
-    /** BER 内容 quad（NEW_ENTITY 格式 / entity atlas）。 */
-    public List<Quad> berQuads() { return berQuads; }
+    /** BER quad，按提交时的 RenderType 实例分组（键为 vanilla memoize 的稳定实例）。 */
+    public Map<RenderType, List<Quad>> typeQuads() { return typeQuads; }
 
     public AABB bounds() { return bounds; }
 
-    public boolean isEmpty() { return blockQuads.isEmpty() && berQuads.isEmpty(); }
+    public boolean isEmpty() { return blockQuads.isEmpty() && typeQuads.isEmpty(); }
 }

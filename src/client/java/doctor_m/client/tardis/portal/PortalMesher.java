@@ -42,7 +42,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -52,14 +54,18 @@ import java.util.concurrent.ConcurrentHashMap;
  * 直接以 ClientLevel 作为 BlockAndTintGetter，方块坐标传绝对坐标。
  *
  * <p>除方块模型外，还烘焙半径内所有 BlockEntity 的 BER 输出（箱子/告示牌/床/钟/
- * 头颅/潜影盒/附魔台书本等）——通过 {@link PortalBeCollector} 翻译 26.3 的
- * SubmitNodeCollector 提交接口：submitModel → setupAnim + renderToBuffer 直捕顶点，
- * submitCustomGeometry → 直接喂给顶点拦截器。BER 内容进 berQuads（NEW_ENTITY /
- * entity atlas），方块内容进 blockQuads（BLOCK / block atlas），两组分开。
+ * 头颅/潜影盒/附魔台书本、基岩模型类自定义 BER 等）——通过 {@link PortalBeCollector}
+ * 翻译 26.3 的 SubmitNodeCollector 提交接口：submitModel → setupAnim +
+ * renderToBuffer 直捕顶点（含 uvMapping 重映射包装），submitCustomGeometry →
+ * 直接喂给顶点拦截器。BER 输出按<b>提交时的 RenderType 实例</b>分组捕获
+ * （{@code typeQuads}）：entity 系 RT 归各自纹理 sheet 组，cutoutMovingBlock /
+ * translucentMovingBlock 等 block-atlas RT 归 block 管线组——PortalViewManager
+ * 渲染时按组绑定 RT 自己的管线与 prepare() 纹理集，管线·图集·顶点格式与
+ * vanilla 完全一致；地形方块进 blockQuads（BLOCK / block atlas / CUTOUT_BLOCK）。
  *
- * <p>注意：BER 烘焙是<b>快照</b>——告示牌文字变化、箱子开合要等下次 mesh 重烘
- * 才反映；submitText / submitBlockModel / submitItem 当前 no-op，告示牌无字、
- * 旗帜与物品展示框内容缺失，属已知取舍。
+ * <p>注意：BER 烘焙是<b>快照</b>——告示牌文字变化、箱子开合、控制台动画相位
+ * 要等下次 mesh 重烘才反映；submitText / submitBlockModel / submitItem 当前
+ * no-op，告示牌无字、旗帜与物品展示框内容缺失，属已知取舍。
  *
  * <p>合并自原 PortalMesher + PortalVertexCollector 两个顶层文件 ——
  * Collector 是 Mesher 的专属实现细节，没有第二个调用方，顺势从
@@ -159,11 +165,11 @@ public final class PortalMesher {
 
         List<PortalMesh.Quad> blockQuads = collector.drainBlockQuads();
 
-        // BER 内容：方块模型之后再烘，Collector 切到 ber 模式捕获
+        // BER 内容：方块模型之后再烘，Collector 按 RenderType 分组捕获
         bakeBlockEntities(level, anchor, collector);
-        List<PortalMesh.Quad> berQuads = collector.drainBerQuads();
+        Map<RenderType, List<PortalMesh.Quad>> typeQuads = collector.drainTypeQuads();
 
-        return new PortalMesh(blockQuads, berQuads);
+        return new PortalMesh(blockQuads, typeQuads);
     }
 
     // =========================================================================
@@ -220,15 +226,16 @@ public final class PortalMesher {
             // 26.3 签名：(be, state, tickProgress, cameraPos, @Nullable CrumblingOverlay)
             renderer.extractRenderState(be, state, 0f, extractCameraPos, null);
 
-            collector.markBerMode();
             BE_COLLECTOR.begin(collector);
 
             // 根变换 = 平移到方块原点（绝对世界坐标）；BER 内部的 push/scale/rotate
             // 叠加在其上，最终顶点与 vanilla 渲染结果一致，只是不做相机减法。
+            // 分组目标由 PortalBeCollector 在每次 submit 时按 RenderType 标记。
             PoseStack pose = new PoseStack();
             pose.translate(be.getBlockPos().getX(), be.getBlockPos().getY(), be.getBlockPos().getZ());
             renderer.submit(state, pose, BE_COLLECTOR, camera);
 
+            // flush 最后一个分组，保证 BE 边界处 quad 划分干净
             collector.markBlockMode();
         } catch (Exception e) {
             // 真正的错误才打印；同一 BE 只报一次
@@ -250,9 +257,12 @@ public final class PortalMesher {
      *
      * <ul>
      * <li>{@code submitModel} —— 调 setupAnim 后 renderToBuffer 直捕（绝大多数
-     * vanilla/mod BER 走这里：箱子、床、钟、头颅、潜影盒、附魔台书本…）；</li>
+     * vanilla/mod BER 走这里：箱子、床、钟、头颅、潜影盒、附魔台书本…）；
+     * 按 renderType 分组捕获——entity RT 归各自 sheet 组，cutoutMovingBlock
+     * 等 block-atlas RT 归 block 管线组（基岩模型类 BER 的 UV 本就是最终
+     * atlas 坐标，回到 block 组即纹理正确）；</li>
      * <li>{@code submitCustomGeometry} —— 把拦截器作为 VertexConsumer 直接交给
-     * 回调（信标光柱、末影门、刷怪笼内粒子框等自定义几何）；</li>
+     * 回调，同样按 renderType 分组（信标光柱、mosslib 基岩模型等）；</li>
      * <li>其余（阴影/名牌/火焰/拴绳/裂纹/物品/gizmo/粒子组）对静态烘焙无意义，no-op。</li>
      * </ul>
      *
@@ -284,13 +294,20 @@ public final class PortalMesher {
             try {
                 model.setupAnim(state);
                 int color = tintedColor == -1 ? 0xFFFFFFFF : tintedColor;
-
+                // 按 RT 分组：entity RT → 各自 sheet 组；cutoutMovingBlock → block 管线组
+                target.markGroupMode(renderType);
+                // uvMapping：BER 模型 UV 是模型局部坐标（0..1 相对单张 sprite），
+                // 引擎渲染时经它重映射到 atlas 内 sprite 位置（旧版 Material.buffer()
+                // 包装器的继任者）。wrap 返回 SpriteCoordinateExpander：
+                // setUv 经 getU/getV 重映射后转发给 target。
                 VertexConsumer sink = uvMapping == null ? target : uvMapping.wrap(target);
                 model.renderToBuffer(poseStack, sink, lightCoords, overlayCoords, color);
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                // 吞掉异常前丢弃挂起中的半个顶点，否则它会随下次 markGroupMode/
+                // markBlockMode 落进错误的分组，造成 4 顶点一组的划分错位
+                target.abortPending();
             }
         }
-
 
         @Override
         public void submitCustomGeometry(PoseStack poseStack, RenderType renderType,
@@ -298,8 +315,10 @@ public final class PortalMesher {
             if (target == null) return;
             try {
                 // 回调拿到 Pose 与拦截器；impl 内部用 addVertex(pose, x, y, z) 施加变换
+                target.markGroupMode(renderType);
                 customGeometryRenderer.render(poseStack.last(), target);
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                target.abortPending();
             }
         }
 
@@ -373,35 +392,41 @@ public final class PortalMesher {
     /**
      * 拦截 VertexConsumer 调用，捕获世界坐标顶点。
      *
-     * <p>双模式捕获：block 模式（方块模型，putBlockBakedQuad 热路径）进
-     * blockCaptured；ber 模式（BER 的 renderToBuffer / CustomGeometry）进
-     * berCaptured。两组纹理集不同，PortalViewManager 渲染时必须分 VBO 分管线。
+     * <p>双通道捕获：地形热路径（putBlockBakedQuad，default 实现依次调用
+     * addVertex/setColor/setUv/setLight/setNormal）直写 blockCaptured；
+     * BER 路径先经 {@link #markGroupMode} 声明目标分组（按提交时的
+     * RenderType 实例），后续顶点进入对应分组。两组渲染方式不同
+     * （管线/纹理/顶点格式由分组键决定），PortalViewManager 按组渲染。
      *
      * <p>注意：26.3 的 VertexConsumer 可能新增抽象方法；若编译失败，
      * 按报错补全对应 setter 即可（逻辑都是记录字段）。
-     * putBlockBakedQuad 走 default 实现，会依次调用 addVertex/setColor/setUv/setLight/setNormal。
      */
     private static final class Collector implements VertexConsumer {
 
+        /** 地形捕获（putBlockBakedQuad 热路径直写这里，不经 active 切换）。 */
         private final List<PortalMesh.Vertex> blockCaptured = new ArrayList<>(1024);
-        private final List<PortalMesh.Vertex> berCaptured = new ArrayList<>(256);
+
+        /** BER 捕获，按 RenderType 实例分组。vanilla RT 全部 memoize，键稳定。 */
+        private final Map<RenderType, List<PortalMesh.Vertex>> typeCaptured = new HashMap<>();
+
         private List<PortalMesh.Vertex> active = blockCaptured;
 
         private float x, y, z;
         private int color = 0xFFFFFFFF;
         private float u, v;
-        private int light = 0;
-        private int overlay = 0;
-        private float nx = 0, ny = 1, nz = 0;
-        private boolean hasVertex = false;
+        private int light;
+        private int overlay;
+        private float nx = 0f, ny = 1f, nz = 0f;
+        private boolean hasVertex;
 
-        /** 切到 BER 捕获模式（先 flush 保证分组边界干净）。 */
-        void markBerMode() {
+
+        /** 后续顶点进入指定 RenderType 的分组（先 flush 保证分组边界干净）。 */
+        void markGroupMode(RenderType rt) {
             flush();
-            active = berCaptured;
+            active = typeCaptured.computeIfAbsent(rt, k -> new ArrayList<>(256));
         }
 
-        /** 切回方块捕获模式。 */
+        /** 切回方块捕获模式（同时 flush 最后一个 BER 分组的挂起顶点）。 */
         void markBlockMode() {
             flush();
             active = blockCaptured;
@@ -485,16 +510,38 @@ public final class PortalMesher {
             }
         }
 
+        /**
+         * 丢弃挂起中的半个顶点（不落盘）。BER 渲染中途抛异常时调用——
+         * 那半个顶点若留着，会随下一次模式切换落进错误的分组，
+         * 把后续 4 顶点一组的划分整体错位成垃圾 quad。
+         */
+        void abortPending() {
+            if (hasVertex) {
+                hasVertex = false;
+                color = 0xFFFFFFFF;
+                u = 0; v = 0;
+                light = 0;
+                overlay = 0;
+                nx = 0; ny = 1; nz = 0;
+            }
+        }
+
         /** 取走方块捕获顶点并清空，每 4 个一组视为一个 quad。 */
         List<PortalMesh.Quad> drainBlockQuads() {
             flush();
             return groupAndClear(blockCaptured);
         }
 
-        /** 取走 BER 捕获顶点并清空，每 4 个一组视为一个 quad。 */
-        List<PortalMesh.Quad> drainBerQuads() {
+        /** 取走全部 RT 分组并清空；空组不产出，RT 键不跨 build 保留。 */
+        Map<RenderType, List<PortalMesh.Quad>> drainTypeQuads() {
             flush();
-            return groupAndClear(berCaptured);
+            Map<RenderType, List<PortalMesh.Quad>> out = new HashMap<>();
+            for (Map.Entry<RenderType, List<PortalMesh.Vertex>> e : typeCaptured.entrySet()) {
+                List<PortalMesh.Quad> quads = groupAndClear(e.getValue());
+                if (!quads.isEmpty()) out.put(e.getKey(), quads);
+            }
+            typeCaptured.clear();
+            return out;
         }
 
         private static List<PortalMesh.Quad> groupAndClear(List<PortalMesh.Vertex> verts) {
