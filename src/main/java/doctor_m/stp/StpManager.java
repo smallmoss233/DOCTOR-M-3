@@ -5,6 +5,7 @@ import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import mosslib.core.dimension.DimensionTemplate;
 import mosslib.core.dimension.DynamicDimensionManager;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
@@ -13,6 +14,7 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.ProblemReporter;
@@ -29,10 +31,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -82,7 +81,7 @@ public final class StpManager {
         if (level != null && data.interiorPos() != null) {
             BlockPos interior = data.interiorPos();
             StpChunkPump.enqueueRadius(player, level, interior.getX(), interior.getZ(), StpConfig.TARDIS_PRELOAD_RADIUS);
-            sendEntitySnapshot(player, level, interior.getX(), interior.getZ());
+            requestEntitySnapshot(server, player, level, interior.getX(), interior.getZ());
         }
     }
 
@@ -106,7 +105,7 @@ public final class StpManager {
         ServerLevel level = server.getLevel(worldDim);
         if (level == null) return;
         StpChunkPump.enqueueRadius(player, level, centerX, centerZ, StpConfig.WORLD_PRELOAD_RADIUS);
-        sendEntitySnapshot(player, level, centerX, centerZ);
+        requestEntitySnapshot(server, player, level, centerX, centerZ);
     }
 
     public static void notifyEnteringWorld(ServerPlayer player, ResourceKey<Level> worldDim) {
@@ -212,6 +211,72 @@ public final class StpManager {
         if (data == null) return;
         ServerPlayNetworking.send(player,
                 new StpPackets.StpChunkS2C(level.dimension().identifier(), pos.x(), pos.z(), data));
+    }
+
+    // ============ 延迟实体快照（反竞态） ============
+
+    /**
+     * 待发送的延迟快照。26.3 反编译确认：tell(TickTask) 不在可达 API 上，且
+     * TickTask 延迟本就是软语义（shouldRun 在 haveTime() 时提前执行）。故自维护
+     * 队列：到期点选在 END_SERVER_TICK——它晚于当 tick 的 level.tick，实体
+     * 管理器的装载队列必然已推进完毕。
+     */
+    private record PendingSnapshot(ServerPlayer player, ServerLevel level,
+                                   int centerX, int centerZ, int dueTick) {}
+
+    private static final List<PendingSnapshot> PENDING_SNAPSHOTS = new ArrayList<>();
+
+    /** 自维护 tick 计数，在 END_SERVER_TICK 处推进；不依赖 server.getTickCount。 */
+    private static int snapshotClock;
+
+    static {
+        // requestEntitySnapshot 与本回调同在服务器主线程，无需同步
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            snapshotClock++;
+            if (PENDING_SNAPSHOTS.isEmpty()) return;
+            List<PendingSnapshot> ready = null;
+            for (Iterator<PendingSnapshot> it = PENDING_SNAPSHOTS.iterator(); it.hasNext(); ) {
+                PendingSnapshot p = it.next();
+                if (p.dueTick() > snapshotClock) continue;
+                it.remove();
+                if (ready == null) ready = new ArrayList<>();
+                ready.add(p);
+            }
+            if (ready == null) return;
+            for (PendingSnapshot p : ready) {
+                try {
+                    sendEntitySnapshot(p.player(), p.level(), p.centerX(), p.centerZ());
+                } catch (Throwable t) {
+                    StpConfig.warn("delayed entity snapshot failed: {}", t.toString());
+                }
+            }
+        });
+    }
+
+    /**
+     * 收集入口：先强制加载覆盖区块，再延迟收集。实体数据与区块分开存盘，
+     * {@code getChunk} 只同步加载方块部分，区块内实体走实体管理器的异步装载
+     * 队列、由它的 tick 推进——同 tick 立即查询会在队列排空前命中空索引
+     * （"方块总在、坐垫概率性消失"的根因）。延迟让队列排空后再收集。
+     * 末位去重：同一玩家同一锚点的未到期快照只排一份（requestPreloadWorld
+     * 路径没有 StpServerState 挡板，站门边每 tick 重触发时自然节流）。
+     */
+    private static void requestEntitySnapshot(MinecraftServer server, ServerPlayer player,
+                                              ServerLevel level, int centerX, int centerZ) {
+        double r = ENTITY_SNAPSHOT_RADIUS;
+        int minCX = (centerX - (int) r) >> 4;
+        int maxCX = (centerX + (int) r) >> 4;
+        int minCZ = (centerZ - (int) r) >> 4;
+        int maxCZ = (centerZ + (int) r) >> 4;
+        for (int cx = minCX; cx <= maxCX; cx++) {
+            for (int cz = minCZ; cz <= maxCZ; cz++) {
+                level.getChunk(cx, cz);
+            }
+        }
+        for (PendingSnapshot p : PENDING_SNAPSHOTS) {
+            if (p.player() == player && p.centerX() == centerX && p.centerZ() == centerZ) return;
+        }
+        PENDING_SNAPSHOTS.add(new PendingSnapshot(player, level, centerX, centerZ, snapshotClock + 2));
     }
 
     /**
