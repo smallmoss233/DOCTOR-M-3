@@ -1,5 +1,6 @@
 package doctor_m.client.tardis.portal;
 
+import com.mojang.blaze3d.platform.Lighting;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
@@ -24,7 +25,9 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BindGroupLayouts;
 import net.minecraft.client.renderer.ProjectionMatrixBuffer;
 import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.Sheets;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -88,8 +91,17 @@ public final class PortalViewManager {
         float lastSkyFactor = 1f;
         long lastMeshRebuildMs;
 
+        /** 方块模型 VBO（BLOCK 格式 / block atlas / CUTOUT_BLOCK 管线）。 */
         GpuBuffer meshBuffer;
         int meshQuadCount;
+
+        /**
+         * BER 内容 VBO（NEW_ENTITY 格式 / entity atlas / ENTITY_SOLID 管线）。
+         * 箱子/床/钟/头颅/潜影盒/附魔台书本等 BlockEntityRenderer 输出。
+         * 纹理集与顶点格式与方块网格不同，必须独立 VBO + 独立 pass。
+         */
+        GpuBuffer berBuffer;
+        int berQuadCount;
 
         GpuBuffer quadBuffer;
         PortalDoorHole.DoorHole quadHole;
@@ -321,6 +333,11 @@ public final class PortalViewManager {
                     entry.meshBuffer = null;
                 }
                 entry.meshQuadCount = 0;
+                if (entry.berBuffer != null) {
+                    entry.berBuffer.close();
+                    entry.berBuffer = null;
+                }
+                entry.berQuadCount = 0;
 
                 entry.mesh = PortalMesher.build(prepared, counterpart);
 
@@ -489,6 +506,8 @@ public final class PortalViewManager {
     private boolean dispose(CacheEntry entry) {
         closeQuietly(entry.meshBuffer);
         entry.meshBuffer = null;
+        closeQuietly(entry.berBuffer);
+        entry.berBuffer = null;
         closeQuietly(entry.quadBuffer);
         entry.quadBuffer = null;
         entry.lastQuadUvs = null;
@@ -550,13 +569,17 @@ public final class PortalViewManager {
                         .withDepthAttachment(target.getDepthTextureView(), OptionalDouble.of(0.0))
                         .build())) {
 
+            Minecraft.getInstance().gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
+
             RenderSystem.bindDefaultUniforms(pass);
             pass.setUniform("Projection", projectionSlice);
+
 
             var transform = RenderSystem.getDynamicUniforms().writeTransform(
                     portalCam.viewMatrix, new Vector4f(1, 1, 1, 1), new Vector3f(), new Matrix4f());
             pass.setUniform("DynamicTransforms", transform);
 
+            // ===== Pass 1：方块模型（BLOCK 格式 / block atlas / CUTOUT_BLOCK） =====
             var terrainSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
             pass.setUniform("Sampler0", Minecraft.getInstance().getTextureManager()
                     .getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView(), terrainSampler);
@@ -564,10 +587,25 @@ public final class PortalViewManager {
             var lightSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
             pass.setUniform("Sampler2", Minecraft.getInstance().gameRenderer.levelLightmap(), lightSampler);
 
-            var pipeline = RenderSystem.getCompiledPipeline(RenderPipelines.CUTOUT_BLOCK);
-            pass.setPipeline(pipeline);
+            var blockPipeline = RenderSystem.getCompiledPipeline(RenderPipelines.CUTOUT_BLOCK);
+            pass.setPipeline(blockPipeline);
+            submitBlockMeshToPass(entry, pass);
 
-            submitMeshToPass(entry, pass);
+            var berPipeline = RenderSystem.getCompiledPipeline(RenderPipelines.ENTITY_SOLID);
+            if (berPipeline != null) {
+                var entitySampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
+                var berAtlas = Minecraft.getInstance().getTextureManager().getTexture(Sheets.CHEST_SHEET);
+                pass.setUniform("Sampler0", berAtlas.getTextureView(), entitySampler);
+
+                pass.setUniform("Sampler1",
+                        Minecraft.getInstance().gameRenderer.overlayTexture().getTextureView(),
+                        entitySampler);
+                pass.setPipeline(berPipeline);
+                submitBerMeshToPass(entry, pass);
+            }
+
+
+
         }
         return true;
     }
@@ -653,10 +691,10 @@ public final class PortalViewManager {
         return Mth.lerp((dayness + 0.35f) / 0.35f, NIGHT_SKY_FACTOR, 1.0f);
     }
 
-    private void submitMeshToPass(CacheEntry entry, RenderPass pass) {
+    private void submitBlockMeshToPass(CacheEntry entry, RenderPass pass) {
         if (entry.meshBuffer == null) {
-            entry.meshQuadCount = entry.mesh.quads().size();
-            entry.meshBuffer = buildMeshBuffer(entry.mesh);
+            entry.meshQuadCount = entry.mesh.blockQuads().size();
+            entry.meshBuffer = buildBlockMeshBuffer(entry.mesh);
         }
         if (entry.meshBuffer == null || entry.meshQuadCount == 0) return;
 
@@ -666,18 +704,35 @@ public final class PortalViewManager {
         pass.drawIndexed(entry.meshQuadCount * 6, 1, 0, 0, 0);
     }
 
-    private static GpuBuffer buildMeshBuffer(PortalMesh mesh) {
-        if (mesh.isEmpty()) return null;
+    private void submitBerMeshToPass(CacheEntry entry, RenderPass pass) {
+        if (entry.berBuffer == null) {
+            entry.berQuadCount = entry.mesh.berQuads().size();
+            entry.berBuffer = buildBerMeshBuffer(entry.mesh);
+        }
+        if (entry.berBuffer == null || entry.berQuadCount == 0) return;
 
-        ByteBufferBuilder byteBuffer = new ByteBufferBuilder(mesh.quads().size() * 4 * 32);
+        pass.setVertexBuffer(0, entry.berBuffer.slice());
+        var autoIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+        pass.setIndexBuffer(autoIndices.getBuffer(entry.berQuadCount * 4), autoIndices.type());
+        pass.drawIndexed(entry.berQuadCount * 6, 1, 0, 0, 0);
+    }
+
+    /**
+     * 方块模型 → BLOCK 格式 VBO（32 字节/顶点：pos+color+uv+light+normal）。
+     * overlay 分量在 BLOCK 格式里不存在，不写入。
+     */
+    private static GpuBuffer buildBlockMeshBuffer(PortalMesh mesh) {
+        if (mesh.blockQuads().isEmpty()) return null;
+
+        ByteBufferBuilder byteBuffer = new ByteBufferBuilder(mesh.blockQuads().size() * 4 * 32);
         try {
             BufferBuilder builder = new BufferBuilder(
                     byteBuffer, PrimitiveTopology.QUADS, DefaultVertexFormat.BLOCK);
-            for (PortalMesh.Quad q : mesh.quads()) {
-                addVertex(builder, q.a());
-                addVertex(builder, q.b());
-                addVertex(builder, q.c());
-                addVertex(builder, q.d());
+            for (PortalMesh.Quad q : mesh.blockQuads()) {
+                addBlockVertex(builder, q.a());
+                addBlockVertex(builder, q.b());
+                addBlockVertex(builder, q.c());
+                addBlockVertex(builder, q.d());
             }
             MeshData data = builder.build();
             if (data == null) return null;
@@ -698,11 +753,57 @@ public final class PortalViewManager {
         }
     }
 
-    private static void addVertex(BufferBuilder builder, PortalMesh.Vertex v) {
+    /**
+     * BER 内容 → NEW_ENTITY 格式 VBO（36 字节/顶点：pos+color+uv+overlay+light+normal）。
+     * overlay 来自烘焙时捕获的原值（模型渲染的 UV1 通道）；
+     * light 同样烘 sky 压暗，与方块网格的夜晚表现一致。
+     */
+    private static GpuBuffer buildBerMeshBuffer(PortalMesh mesh) {
+        if (mesh.berQuads().isEmpty()) return null;
+
+        ByteBufferBuilder byteBuffer = new ByteBufferBuilder(mesh.berQuads().size() * 4 * 36);
+        try {
+            BufferBuilder builder = new BufferBuilder(
+                    byteBuffer, PrimitiveTopology.QUADS, DefaultVertexFormat.ENTITY);
+            for (PortalMesh.Quad q : mesh.berQuads()) {
+                addBerVertex(builder, q.a());
+                addBerVertex(builder, q.b());
+                addBerVertex(builder, q.c());
+                addBerVertex(builder, q.d());
+            }
+            MeshData data = builder.build();
+            if (data == null) return null;
+            try {
+                GpuBuffer buffer = RenderSystem.getDevice().createBuffer(
+                        () -> "portal_ber_vbo", 32 | 8 | 2, data.vertexBuffer().remaining());
+                try (var view = buffer.map(false, true)) {
+                    var src = data.vertexBuffer();
+                    src.position(0);
+                    view.data().put(src);
+                }
+                return buffer;
+            } finally {
+                data.close();
+            }
+        } finally {
+            byteBuffer.close();
+        }
+    }
+
+    private static void addBlockVertex(BufferBuilder builder, PortalMesh.Vertex v) {
         builder.addVertex(v.x(), v.y(), v.z())
                 .setColor(v.color())
                 .setUv(v.u(), v.v())
-                .setOverlay(net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY)
+                .setOverlay(OverlayTexture.NO_OVERLAY)
+                .setLight(applySkyDimming(v.light()))
+                .setNormal(v.nx(), v.ny(), v.nz());
+    }
+
+    private static void addBerVertex(BufferBuilder builder, PortalMesh.Vertex v) {
+        builder.addVertex(v.x(), v.y(), v.z())
+                .setColor(v.color())
+                .setUv(v.u(), v.v())
+                .setOverlay(v.overlay())
                 .setLight(applySkyDimming(v.light()))
                 .setNormal(v.nx(), v.ny(), v.nz());
     }
