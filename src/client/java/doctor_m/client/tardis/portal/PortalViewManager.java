@@ -58,7 +58,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ul>
  * <li>offscreen（{@link #renderOffscreenPass}）——虚拟相机从对面门洞看进
  * 预构建维度，方块模型走 CUTOUT_BLOCK，BER 输出按提交时的 RenderType
- * 分组渲染（管线/纹理/顶点格式由 RT 自带，与 vanilla 一致）；</li>
+ * 分组渲染（管线/纹理/顶点格式由 RT 自带，与 vanilla 一致）；静态网格
+ * 之后由 {@link PortalEntityRenderer} 在<b>同一个 pass</b> 内每帧动态
+ * 绘制门内实体（影世界活体层）；</li>
  * <li>主 pass（{@link #renderPortalQuad}）——FBO 画面按门洞角点的真实
  * 投影 UV 贴回当前维度的门洞 quad。</li>
  * </ul>
@@ -84,45 +86,33 @@ public final class PortalViewManager {
         Direction facing;
         PortalMesh mesh;
         PortalCamera.Framebuffer framebuffer;
-
         /** 当前门的门洞（当前维度，主 pass quad 用）。 */
         PortalDoorHole.DoorHole hole;
-
         /** 对面门的门洞（预构建维度，FBO 视锥用）——视锥必须钉在对侧坐标上，用本地门洞会完全错位。 */
         PortalDoorHole.DoorHole remoteHole;
-
         Direction remoteFacing;
-
         int chunkRevision;
         /** 上次烘焙的 skyFactor；变化超阈值触发重烘（压暗烘在顶点里）。 */
         float lastSkyFactor = 1f;
         long lastMeshRebuildMs;
-
         /** 方块模型 VBO（BLOCK / block atlas / CUTOUT_BLOCK）。 */
         GpuBuffer meshBuffer;
         int meshQuadCount;
-
         /** BER VBO，按捕获时的 RenderType 实例分组（键为 vanilla memoize 的稳定实例）。 */
         final Map<RenderType, GpuBuffer> typeBuffers = new HashMap<>();
         final Map<RenderType, Integer> typeQuadCounts = new HashMap<>();
-
         GpuBuffer quadBuffer;
         PortalDoorHole.DoorHole quadHole;
         float lastQuadAlpha = -1f;
-
         /** quad 采样 FBO 接近 1:1 时用 NEAREST（消除亚像素重采样软化），否则 LINEAR。 */
         boolean quadSamplerNearest;
-
         /** 上一帧 quad UV（[u0,v0,...]），用于跳过不变 buffer 重建 + FBO 尺寸的 UV span 反推。 */
         float[] lastQuadUvs;
-
         /** 本帧 FBO 视锥投影 / 虚拟相机视图矩阵（offscreen 写入，quad 贴回 UV 计算用）。 */
         Matrix4f frustumProj;
         Matrix4f portalView;
-
         /** 本帧淡入透明度快照（quad 与 mask 共用）。 */
         float fadeAlpha = 1.0f;
-
         /**
          * 本帧是否实际渲染——mask 与 quad 的唯一事实来源，两边不得各自剔除。
          * 贴脸 frustum invalid 时不置位，避免"洞打了但 quad 是清屏色"。
@@ -150,27 +140,24 @@ public final class PortalViewManager {
     // 对侧维度的 sky 区域会恒亮。压暗烘进顶点 sky nibble（曲线列内梯度健康，
     // 更小 nibble = 更暗采样点）；block nibble 不动，火把照常亮。清屏色同步乘
     // factor，否则夜晚地面暗、天际线仍白天色。
-
     private static float skyFactor = 1f;
     /** 深夜下限：15×0.25 → sky nibble 4 ≈ 月夜观感。 */
     private static final float NIGHT_SKY_FACTOR = 0.25f;
 
-    private final LinkedHashMap<DoorKey, CacheEntry> cache =
-            new LinkedHashMap<>(16, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<DoorKey, CacheEntry> eldest) {
-                    if (size() > MAX_CACHED_PORTALS) {
-                        dispose(eldest.getValue());
-                        return true;
-                    }
-                    return false;
-                }
-            };
+    private final LinkedHashMap<DoorKey, CacheEntry> cache = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<DoorKey, CacheEntry> eldest) {
+            if (size() > MAX_CACHED_PORTALS) {
+                dispose(eldest.getValue());
+                return true;
+            }
+            return false;
+        }
+    };
 
     private final Set<TardisDoorBlockEntity> activeDoors = ConcurrentHashMap.newKeySet();
 
     private volatile boolean invalidateRequested;
-
     private long holeRevision;
 
     public long holeRevision() {
@@ -226,18 +213,14 @@ public final class PortalViewManager {
     public void renderOffscreenPass() {
         var mc = Minecraft.getInstance();
         if (mc.level == null) return;
-
         if (portalProjectionBuffer == null) {
             portalProjectionBuffer = new ProjectionMatrixBuffer("Tardis Portal Projection");
         }
-
         if (invalidateRequested) {
             invalidateRequested = false;
             disposeAll();
         }
-
         var camera = mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState;
-
         ClientLevel prepared = StpClientState.portalLevel();
         if (prepared == null) {
             skyFactor = 1f;
@@ -245,9 +228,7 @@ public final class PortalViewManager {
             disposeAll();
             return;
         }
-
         skyFactor = computeSkyFactor(prepared);
-
         if (!activeDoors.isEmpty()) {
             StpClientState.portalKeepAlive();
         }
@@ -255,27 +236,22 @@ public final class PortalViewManager {
         for (CacheEntry e : cache.values()) {
             e.activeThisFrame = false;
         }
-
         cache.entrySet().removeIf(entry -> {
             DoorKey key = entry.getKey();
             if (!mc.level.dimension().equals(key.dimension())) {
                 return dispose(entry.getValue());
             }
             BlockEntity be = mc.level.getBlockEntity(key.pos());
-            boolean gone = !(be instanceof TardisDoorBlockEntity door)
-                    || door.isRemoved()
-                    || !door.isOpen();
+            boolean gone = !(be instanceof TardisDoorBlockEntity door) || door.isRemoved() || !door.isOpen();
             return gone && dispose(entry.getValue());
         });
 
         List<CacheEntry> candidates = new ArrayList<>(activeDoors.size());
-
         for (TardisDoorBlockEntity door : activeDoors) {
             if (door.isRemoved() || !door.isOpen()) continue;
             BlockPos counterpart = door.getCounterpartPos();
             if (counterpart == null) continue;
             if (!(door.getBlockState().getBlock() instanceof AbstractTardisDoorBlock)) continue;
-
             Direction facing = door.getBlockState().getValue(AbstractTardisDoorBlock.FACING);
             Identifier appearanceId = door.getAppearance();
             Level doorLevel = door.getLevel();
@@ -290,16 +266,15 @@ public final class PortalViewManager {
 
             long nowMs = System.currentTimeMillis();
             int revision = StpClientState.chunkRevision();
-
             boolean inputChanged = entry.sourceLevel != prepared
                     || !counterpart.equals(entry.anchor)
                     || entry.facing != facing
                     || !Objects.equals(entry.appearanceId, appearanceId);
-
             // skyFactor 变化不受 200ms 节流：dayTime 只在 prepare 重发时更新，频率天然低。
+            // 影世界：本地 tick 步进 dayTime 后 skyFactor 变化频率=昼夜曲线斜率，
+            // 阈值 0.005 在黄昏时段约每 40-80 tick 触发一次重烘（雾色缓变，可接受）。
             boolean contentChanged =
-                    (revision != entry.chunkRevision
-                            && nowMs - entry.lastMeshRebuildMs >= MESH_REBUILD_INTERVAL_MS)
+                    (revision != entry.chunkRevision && nowMs - entry.lastMeshRebuildMs >= MESH_REBUILD_INTERVAL_MS)
                             || Math.abs(skyFactor - entry.lastSkyFactor) > 0.005f;
 
             if (entry.mesh == null || inputChanged || contentChanged) {
@@ -321,24 +296,21 @@ public final class PortalViewManager {
                 entry.typeQuadCounts.clear();
 
                 entry.mesh = PortalMesher.build(prepared, counterpart);
-
                 // 本地门洞用本侧 asset，远端门洞用对侧 asset（门洞几何按外观缩放）
                 TardisAppearance app = TardisAppearanceRegistry.get(appearanceId);
                 entry.hole = PortalDoorHole.extract(door.getBlockPos(), facing,
                         bedrockOf(app, door.isExterior()));
                 entry.remoteFacing = door.getCounterpartFacing();
                 entry.remoteHole = PortalDoorHole.extract(
-                        counterpart, entry.remoteFacing, bedrockOf(app, !door.isExterior()));
-
+                        counterpart, entry.remoteFacing,
+                        bedrockOf(app, !door.isExterior()));
                 holeRevision++;
             }
 
             if (entry.hole == null || entry.remoteHole == null || entry.mesh.isEmpty()) continue;
-
             entry.fadeAlpha = Mth.clamp(door.getFadeAlpha(), 0.0f, 1.0f);
             candidates.add(entry);
         }
-
         activeDoors.clear();
 
         if (candidates.size() > MAX_ACTIVE_PER_FRAME) {
@@ -354,16 +326,14 @@ public final class PortalViewManager {
             if (entry.framebuffer == null) {
                 entry.framebuffer = new PortalCamera.Framebuffer();
             }
-
             // offscreen 投影分辨率无关（NDC），FBO 改尺寸不影响 quad UV 计算
             int[] fbo = quadFootprintPx(entry, camera);
             entry.framebuffer.resize(fbo[0], fbo[1]);
-
             // fbo[2]/[3] 为量化前的原始需求尺寸，比值即真实缩放率
             float ratioW = fbo[2] > 0 ? (float) fbo[0] / fbo[2] : 1f;
             float ratioH = fbo[3] > 0 ? (float) fbo[1] / fbo[3] : 1f;
-            entry.quadSamplerNearest =
-                    ratioW >= 0.8f && ratioW <= 1.35f && ratioH >= 0.8f && ratioH <= 1.35f;
+            entry.quadSamplerNearest = ratioW >= 0.8f && ratioW <= 1.35f
+                    && ratioH >= 0.8f && ratioH <= 1.35f;
 
             if (doRenderToTarget(entry, camera, prepared)) {
                 entry.activeThisFrame = true;
@@ -394,7 +364,6 @@ public final class PortalViewManager {
         var mc = Minecraft.getInstance();
         int winW = Math.max(1, mc.getWindow().getWidth());
         int winH = Math.max(1, mc.getWindow().getHeight());
-
         PortalDoorHole.DoorHole hole = entry.hole;
         if (hole == null) return new int[]{winW, winH, winW, winH};
 
@@ -402,7 +371,6 @@ public final class PortalViewManager {
         float aspect = (float) winW / winH;
         Matrix4f proj = new Matrix4f()
                 .perspective((float) Math.toRadians(fovDeg), aspect, 0.05f, 1000f);
-
         Vec3 eyeEff = effectiveEyePos(camera);
         Matrix4f view = new Matrix4f(camera.viewRotationMatrix);
         view.translate(-(float) eyeEff.x, -(float) eyeEff.y, -(float) eyeEff.z);
@@ -497,19 +465,15 @@ public final class PortalViewManager {
 
     private boolean doRenderToTarget(CacheEntry entry, CameraRenderState camera, ClientLevel prepared) {
         var target = entry.framebuffer.getTarget();
-
         PortalCamera portalCam = new PortalCamera(
-                entry.hole, entry.facing,
-                entry.remoteHole, entry.remoteFacing,
+                entry.hole, entry.facing, entry.remoteHole, entry.remoteFacing,
                 effectiveEyePos(camera));
-
         PortalCamera.Frustum frustum = new PortalCamera.Frustum(portalCam, entry.remoteHole, camera.depthFar);
         if (!frustum.valid) {
             return false;
         }
         entry.frustumProj = new Matrix4f(frustum.projectionMatrix);
         entry.portalView = new Matrix4f(portalCam.viewMatrix);
-
         GpuBufferSlice projectionSlice = portalProjectionBuffer.getBuffer(frustum.projectionMatrix);
 
         for (RenderType rt : entry.mesh.typeQuads().keySet()) {
@@ -517,6 +481,11 @@ public final class PortalViewManager {
                 rt.prepare();
             }
         }
+        // ===== 活体层纹理预备（26.3 RenderPearl：上传禁止在 pass 内） =====
+        // 与上面静态网格的 pass 前 prepare 同款模式：活体层本帧涉及的每组 RT
+        // 引用的全部纹理（基础皮肤/变体/图层，原版与模组一律适用）在此无 pass
+        // 环境下合法上传；pass 内 renderLive 的 prepare 全部命中缓存。
+        PortalEntityRenderer.prepareLive(prepared, entry.anchor, camera);
 
         try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
                 RenderPassDescriptor.builder(() -> "Tardis Portal Offscreen")
@@ -524,12 +493,9 @@ public final class PortalViewManager {
                                 Optional.of(oppositeClearColor(prepared, BlockPos.containing(portalCam.position))))
                         .withDepthAttachment(target.getDepthTextureView(), OptionalDouble.of(0.0))
                         .build())) {
-
             Minecraft.getInstance().gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
-
             RenderSystem.bindDefaultUniforms(pass);
             pass.setUniform("Projection", projectionSlice);
-
             var transform = RenderSystem.getDynamicUniforms().writeTransform(
                     portalCam.viewMatrix, new Vector4f(1, 1, 1, 1), new Vector3f(), new Matrix4f());
             pass.setUniform("DynamicTransforms", transform);
@@ -538,10 +504,8 @@ public final class PortalViewManager {
             var terrainSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
             pass.setUniform("Sampler0", Minecraft.getInstance().getTextureManager()
                     .getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView(), terrainSampler);
-
             var lightSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
             pass.setUniform("Sampler2", Minecraft.getInstance().gameRenderer.levelLightmap(), lightSampler);
-
             pass.setPipeline(RenderSystem.getCompiledPipeline(RenderPipelines.CUTOUT_BLOCK));
             submitBlockMeshToPass(entry, pass);
 
@@ -555,7 +519,6 @@ public final class PortalViewManager {
                 RenderType rt = group.getKey();
                 var compiled = RenderSystem.getCompiledPipeline(rt.pipeline());
                 if (compiled == null) continue;
-
                 PreparedRenderType preparedRT = rt.prepare();
                 pass.setPipeline(compiled);
                 for (PreparedRenderType.Texture t : preparedRT.textures()) {
@@ -563,6 +526,12 @@ public final class PortalViewManager {
                 }
                 submitTypeMeshToPass(entry, pass, rt);
             }
+
+            // ===== 活体层：门内实体每帧动态烘焙（影世界） =====
+            // 复用本 pass 的 Projection / DynamicTransforms（门户相机变换）与深度
+            // 缓冲，与静态网格在同一 FBO 内经深度测试正确合成。必须在 pass 关闭前。
+            // 纹理已由 pass 外的 prepareLive 预热，这里 prepare 全部命中缓存。
+            PortalEntityRenderer.renderLive(prepared, entry.anchor, pass, camera, false);
         }
         return true;
     }
@@ -594,6 +563,8 @@ public final class PortalViewManager {
      * FBO 清屏色 = 对侧维度雾色（烘焙网格 16 格边界渐隐进雾色，硬切边不可见）。
      * 夜晚乘 skyFactor 与方块同步；fallback 暗色不乘。
      * <b>实机校准点</b>：若夜晚雾色双重压暗（FOG_COLOR 本身随时间变化），去掉乘法。
+     * 影世界：levelData 的 dayTime 被 tickShadowWorld 持续步进，FOG_COLOR 随
+     * 对侧时间自然推移——清屏色会跟着黄昏→夜晚变色。
      */
     private static Vector4f oppositeClearColor(ClientLevel level, BlockPos pos) {
         Vector3fc fog = level.environmentAttributes()
@@ -612,12 +583,13 @@ public final class PortalViewManager {
      * 对侧维度天光压暗因子。dayness = cos((celestial − 0.25)·2π)：≥0 全亮，
      * ≤−0.35（约 tick 14250..21750，原版深夜）压到 NIGHT_SKY_FACTOR，中间线性过渡。
      * 边界：dayTime 未同步、对侧无天光层（内饰）→ 不压暗。
+     * 影世界：dayTime 由客户端每 tick 本地步进，本函数随帧连续变化——
+     * 昼夜压暗平滑推进（>0.005 阈值触发顶点重烘，见 renderOffscreenPass）。
      */
     private static float computeSkyFactor(ClientLevel prepared) {
         long dayTime = StpClientState.portalDayTime();
         DimensionType dimType = prepared.dimensionType();
         if (dayTime < 0 || !dimType.hasSkyLight()) return 1f;
-
         float celestial = Mth.frac((float) dayTime / 24000f);
         float dayness = Mth.cos((celestial - 0.25f) * (float) (Math.PI * 2));
         if (dayness >= 0f) return 1f;
@@ -631,7 +603,6 @@ public final class PortalViewManager {
             entry.meshBuffer = buildBlockMeshBuffer(entry.mesh);
         }
         if (entry.meshBuffer == null || entry.meshQuadCount == 0) return;
-
         pass.setVertexBuffer(0, entry.meshBuffer.slice());
         var autoIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
         pass.setIndexBuffer(autoIndices.getBuffer(entry.meshQuadCount * 4), autoIndices.type());
@@ -650,7 +621,6 @@ public final class PortalViewManager {
         }
         int quadCount = entry.typeQuadCounts.getOrDefault(rt, 0);
         if (quadCount == 0) return;
-
         pass.setVertexBuffer(0, buffer.slice());
         var autoIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
         pass.setIndexBuffer(autoIndices.getBuffer(quadCount * 4), autoIndices.type());
@@ -660,7 +630,6 @@ public final class PortalViewManager {
     /** 方块模型 → BLOCK 格式 VBO（overlay 分量在 BLOCK 格式里不存在，不写入）。 */
     private static GpuBuffer buildBlockMeshBuffer(PortalMesh mesh) {
         if (mesh.blockQuads().isEmpty()) return null;
-
         ByteBufferBuilder byteBuffer = new ByteBufferBuilder(mesh.blockQuads().size() * 4 * 32);
         try {
             BufferBuilder builder = new BufferBuilder(
@@ -693,8 +662,9 @@ public final class PortalViewManager {
     /**
      * RT 组 → VBO。顶点格式来自 rt.format()（entity 系即 ENTITY，moving block 系即
      * BLOCK），不再硬编码。缓冲按 64B/顶点保守预留（覆盖 36B 的 ENTITY），可自动扩容。
+     * 包内开放：PortalEntityRenderer 活体层每帧临时构建复用。
      */
-    private static GpuBuffer buildTypeBuffer(RenderType rt, List<PortalMesh.Quad> quads) {
+    static GpuBuffer buildTypeBuffer(RenderType rt, List<PortalMesh.Quad> quads) {
         ByteBufferBuilder byteBuffer = new ByteBufferBuilder(quads.size() * 4 * 64);
         try {
             BufferBuilder builder = new BufferBuilder(byteBuffer, PrimitiveTopology.QUADS, rt.format());
@@ -732,11 +702,12 @@ public final class PortalViewManager {
                 .setNormal(v.nx(), v.ny(), v.nz());
     }
 
-    private static void addTypeVertex(BufferBuilder builder, PortalMesh.Vertex v) {
+    /** 包内开放：活体层实体的 RT 组顶点走同一构建路径（含天光压暗）。 */
+    static void addTypeVertex(BufferBuilder builder, PortalMesh.Vertex v) {
         builder.addVertex(v.x(), v.y(), v.z())
                 .setColor(v.color())
                 .setUv(v.u(), v.v())
-                .setOverlay(v.overlay())   // BLOCK 格式的构建器会静默忽略（地形路径已验证）
+                .setOverlay(v.overlay()) // BLOCK 格式的构建器会静默忽略（地形路径已验证）
                 .setLight(applySkyDimming(v.light()))
                 .setNormal(v.nx(), v.ny(), v.nz());
     }
@@ -758,12 +729,9 @@ public final class PortalViewManager {
     public void renderPortalQuad(RenderPass pass) {
         var mc = Minecraft.getInstance();
         if (mc.level == null) return;
-
         var camera = mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState;
-
         var projection = RenderSystem.getProjectionMatrixBuffer();
         if (projection != null) pass.setUniform("Projection", projection);
-
         Matrix4f camMat = new Matrix4f(camera.viewRotationMatrix);
         camMat.translate((float) -camera.pos.x, (float) -camera.pos.y, (float) -camera.pos.z);
         var transform = RenderSystem.getDynamicUniforms().writeTransform(
@@ -776,8 +744,7 @@ public final class PortalViewManager {
             if (entry.frustumProj == null || entry.portalView == null) continue;
 
             float[][] uvs = computeQuadUvs(entry);
-            if (entry.quadBuffer == null
-                    || entry.quadHole != entry.hole
+            if (entry.quadBuffer == null || entry.quadHole != entry.hole
                     || quadAlphaOf(entry) != entry.lastQuadAlpha
                     || uvsChanged(uvs, entry.lastQuadUvs)) {
                 closeQuietly(entry.quadBuffer);
@@ -792,7 +759,6 @@ public final class PortalViewManager {
             var sampler = RenderSystem.getSamplerCache().getClampToEdge(
                     entry.quadSamplerNearest ? FilterMode.NEAREST : FilterMode.LINEAR);
             pass.setUniform("Sampler0", target.getColorTextureView(), sampler);
-
             pass.setPipeline(RenderSystem.getCompiledPipeline(PORTAL_PLANE));
             pass.setVertexBuffer(0, entry.quadBuffer.slice());
             var autoIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
@@ -858,14 +824,13 @@ public final class PortalViewManager {
             putQuadVertex(builder, hole.bl(), uvs[3][0], uvs[3][1], color);
             putQuadVertex(builder, hole.br(), uvs[2][0], uvs[2][1], color);
             putQuadVertex(builder, hole.tr(), uvs[1][0], uvs[1][1], color);
-
             MeshData meshData = builder.build();
             if (meshData == null) return null;
             try {
                 GpuBuffer buffer = RenderSystem.getDevice().createBuffer(
                         () -> "portal_quad_vbo", 32 | 8 | 2, meshData.vertexBuffer().remaining());
                 try (var view = buffer.map(false, true)) {
-                    var src = meshData.vertexBuffer();
+                    var src = dataVertexBuffer(meshData);
                     src.position(0);
                     view.data().put(src);
                 }
@@ -876,6 +841,10 @@ public final class PortalViewManager {
         } finally {
             bb.close();
         }
+    }
+
+    private static java.nio.ByteBuffer dataVertexBuffer(MeshData meshData) {
+        return meshData.vertexBuffer();
     }
 
     private static void putQuadVertex(BufferBuilder builder, Vec3 worldPos, float u, float v, int color) {

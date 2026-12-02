@@ -3,6 +3,7 @@ package doctor_m.client;
 import doctor_m.client.command.BedrockDebugCommand;
 import doctor_m.client.gui.pip.GuiBedrockModelRenderer;
 import doctor_m.client.network.DMClientNetwork;
+import doctor_m.client.stp.ShadowWorldTicker;
 import doctor_m.client.stp.StpClientState;
 import doctor_m.client.tardis.appearance.TardisAppearancePlugin;
 import doctor_m.client.tardis.console.ConsoleAnimationController;
@@ -47,6 +48,8 @@ public class DOCTOR_MClient implements ClientModInitializer {
         ClientHandlers.handle(StpPackets.PREPARE_S2C, StpClientState::onPrepare);
         ClientHandlers.handle(StpPackets.ENTITIES_S2C, StpClientState::onEntitySnapshot);
         ClientHandlers.handle(StpPackets.CHUNK_S2C,    StpClientState::onChunkData);
+        ClientHandlers.handle(StpPackets.DELTA_S2C,    StpClientState::onEntityDelta);
+        ShadowWorldTicker.register();
 
         // 区块写入节流：把一次维度切换涌来的几百个区块摊到多帧上写。
         ClientTickEvents.END_CLIENT_TICK

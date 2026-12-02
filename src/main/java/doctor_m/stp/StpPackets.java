@@ -8,22 +8,20 @@ import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 public final class StpPackets {
-
     private StpPackets() {}
 
     private static final PayloadRegistrar REG = new PayloadRegistrar("doctor_m");
 
-    public static final CustomPacketPayload.Type<StpPrepareS2C> PREPARE_S2C =
-            REG.s2c("stp_prepare", StpPrepareS2C.STREAM_CODEC);
-    public static final CustomPacketPayload.Type<StpChunkRequestC2S> CHUNK_REQUEST_C2S =
-            REG.c2s("stp_chunk_req", StpChunkRequestC2S.STREAM_CODEC);
-    public static final CustomPacketPayload.Type<StpChunkS2C> CHUNK_S2C =
-            REG.s2c("stp_chunk", StpChunkS2C.STREAM_CODEC);
-    public static final CustomPacketPayload.Type<StpEntitiesS2C> ENTITIES_S2C =
-            REG.s2c("stp_entities", StpEntitiesS2C.STREAM_CODEC);
+    public static final CustomPacketPayload.Type<StpPrepareS2C> PREPARE_S2C = REG.s2c("stp_prepare", StpPrepareS2C.STREAM_CODEC);
+    public static final CustomPacketPayload.Type<StpChunkRequestC2S> CHUNK_REQUEST_C2S = REG.c2s("stp_chunk_req", StpChunkRequestC2S.STREAM_CODEC);
+    public static final CustomPacketPayload.Type<StpChunkS2C> CHUNK_S2C = REG.s2c("stp_chunk", StpChunkS2C.STREAM_CODEC);
+    public static final CustomPacketPayload.Type<StpEntitiesS2C> ENTITIES_S2C = REG.s2c("stp_entities", StpEntitiesS2C.STREAM_CODEC);
+    public static final CustomPacketPayload.Type<StpEntityDeltaS2C> DELTA_S2C = REG.s2c("stp_delta", StpEntityDeltaS2C.STREAM_CODEC);
 
     public static void register() {
         REG.commit();
@@ -126,11 +124,13 @@ public final class StpPackets {
      * <p>原版区块包不含实体——实体走独立 AddEntity 包族，且客户端 handler
      * 绑定当前连接的 level，无法用于预构建实例，所以走 NBT 路线：服务端
      * save 收集、客户端 loadEntitiesRecursive 在 prepared level 重建。NBT
-     * 自带全部 synched data（盔甲架姿势/展示框物品/掉落物 stack/坐垫颜色），
-     * 实体不入 tick 循环，位置定格在快照时刻——与门户烘焙语义一致。
+     * 自带全部 synched data（盔甲架姿势/展示框物品/掉落物 stack/坐垫颜色）。
+     *
+     * <p>根标签含两个列表：<b>Entities</b>（普通实体，走工厂重建）与
+     * <b>Players</b>（玩家完整 NBT——PLAYER 的工厂为 null，客户端手工构造
+     * RemotePlayer 后 Entity.load 灌入）。
      *
      * <p>空列表也发：客户端按"清空旧实体"处理，保证实体全撤走能正确反映。
-     * 该通道后续由影世界复用（服务端周期重推 → 门内实体活起来）。
      */
     public record StpEntitiesS2C(
             Identifier dimensionId,
@@ -145,6 +145,78 @@ public final class StpPackets {
         @Override
         public Type<? extends CustomPacketPayload> type() {
             return ENTITIES_S2C;
+        }
+    }
+
+    /**
+     * 服务端 → 客户端：影世界实体增量流（10Hz）。只含"动了"的实体与"消失"的
+     * uuid，静止实体零字节。玩家与 Mob 同流——玩家的创建走快照 Players 列表，
+     * <b>驱动共用这条流</b>：lerpTo 写目标、原版 3-tick 插值（由客户端
+     * tickShadowWorld 的实体 tick 推进）把 10Hz 抹成逐帧平滑。
+     *
+     * <p>对未知 uuid 的增量客户端静默丢弃（新建实体最迟 10s 随快照出现）。
+     * pose/flags 只有 RemotePlayer 消费；Mob 姿态客户端自算。
+     * pose 是 Pose.ordinal()——收发两端同 jar，枚举序一致。
+     */
+    public record StpEntityDeltaS2C(
+            Identifier dimensionId,
+            List<Entry> entries,
+            List<UUID> gone
+    ) implements CustomPacketPayload {
+
+        public static final byte FLAG_SPRINT = 1;
+
+        /** 单实体增量：绝对坐标 + 身体/头/俯仰 + 姿态序号 + 标志位。 */
+        public record Entry(UUID uuid, float x, float y, float z,
+                            float bodyYaw, float headYaw, float pitch,
+                            byte pose, byte flags) {}
+
+        public static final StreamCodec<RegistryFriendlyByteBuf, StpEntityDeltaS2C> STREAM_CODEC = new StreamCodec<>() {
+            @Override
+            public StpEntityDeltaS2C decode(RegistryFriendlyByteBuf buf) {
+                Identifier dim = Identifier.STREAM_CODEC.decode(buf);
+                int n = buf.readVarInt();
+                List<Entry> entries = new ArrayList<>(n);
+                for (int i = 0; i < n; i++) {
+                    entries.add(new Entry(
+                            UUIDUtil.STREAM_CODEC.decode(buf),
+                            buf.readFloat(), buf.readFloat(), buf.readFloat(),
+                            buf.readFloat(), buf.readFloat(), buf.readFloat(),
+                            buf.readByte(), buf.readByte()));
+                }
+                int g = buf.readVarInt();
+                List<UUID> gone = new ArrayList<>(g);
+                for (int i = 0; i < g; i++) {
+                    gone.add(UUIDUtil.STREAM_CODEC.decode(buf));
+                }
+                return new StpEntityDeltaS2C(dim, entries, gone);
+            }
+
+            @Override
+            public void encode(RegistryFriendlyByteBuf buf, StpEntityDeltaS2C v) {
+                Identifier.STREAM_CODEC.encode(buf, v.dimensionId());
+                buf.writeVarInt(v.entries().size());
+                for (Entry e : v.entries()) {
+                    UUIDUtil.STREAM_CODEC.encode(buf, e.uuid());
+                    buf.writeFloat(e.x());
+                    buf.writeFloat(e.y());
+                    buf.writeFloat(e.z());
+                    buf.writeFloat(e.bodyYaw());
+                    buf.writeFloat(e.headYaw());
+                    buf.writeFloat(e.pitch());
+                    buf.writeByte(e.pose());
+                    buf.writeByte(e.flags());
+                }
+                buf.writeVarInt(v.gone().size());
+                for (UUID id : v.gone()) {
+                    UUIDUtil.STREAM_CODEC.encode(buf, id);
+                }
+            }
+        };
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return DELTA_S2C;
         }
     }
 }
