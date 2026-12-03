@@ -68,7 +68,6 @@ public class TardisDoorRenderer
         state.exterior = be.isExterior();
         state.fadeAlpha = be.getFadeAlpha();
 
-        // BOTI：对端门锚点（门户渲染用）
         state.counterpartPos = be.getCounterpartPos();
         state.counterpartFacing = be.getCounterpartFacing();
 
@@ -82,7 +81,6 @@ public class TardisDoorRenderer
 
         boolean isOpen = be.isOpen();
 
-        // ★ 将此门注册到 PortalViewManager 中，方便离屏渲染获取
         if (isOpen && state.counterpartPos != null) {
             PortalViewManager.get().trackActiveDoor(be);
         }
@@ -101,7 +99,6 @@ public class TardisDoorRenderer
         anim.lastOpen = isOpen;
         anim.lastSeenMs = nowMs;
 
-        // 按"距上次清理是否满 10 秒"触发，读起来就是它想表达的意思。
         if (nowMs - lastSweepMs >= STATE_TTL_MS) {
             lastSweepMs = nowMs;
             ANIM_STATES.entrySet().removeIf(e -> nowMs - e.getValue().lastSeenMs > STATE_TTL_MS);

@@ -47,8 +47,6 @@ public final class TardisFlight {
     private static final int TAKEOFF_TICKS = 360;
     /** 降落时长（tick）= MAT 音效时长 20 秒。 */
     private static final int LANDING_TICKS = 400;
-    /** 坠机时长（tick）：比正常降落短得多。 */
-    private static final int CRASH_TICKS = 100;
     /** 飞行循环音效间隔（tick）。 */
     private static final int FLYING_SOUND_INTERVAL = 50;
     /** 起飞后多久开始淡出外壳（前面的时间留给关门动画）。 */
@@ -135,16 +133,12 @@ public final class TardisFlight {
 
     public static boolean startCrash(MinecraftServer server, TardisData data) {
         if (data.state() != TardisState.FLYING) return false;
-
         data.clearDestination();
         data.setThrottle(0);
-
         applyDestination(server, data);
         TardisFlightEffects.placeExterior(server, data);
-
-        data.setState(TardisState.LANDING, CRASH_TICKS);
+        data.setState(TardisState.LANDING, LANDING_TICKS);
         TardisManager.getRegistry(server).setDirty();
-
         TardisFlightEffects.playSound(server, data, DMSounds.MAT, 1.4f, 0.6f);
         return true;
     }
@@ -163,18 +157,17 @@ public final class TardisFlight {
         }
     }
 
-    /** 起飞：中途淡出外壳，倒计时结束转入 FLYING。 */
+    /** 起飞：30t 关门动画后按 DEMAT 脉冲轨道淡出外壳，轨道播完（起飞后 215t）移除方块。 */
     private static void tickTakeoff(MinecraftServer server, TardisData data, int remaining) {
         int elapsed = TAKEOFF_TICKS - remaining;
-
         if (elapsed == FADE_START_DELAY) {
             TardisFlightEffects.startFadeOut(server, data);
         }
-        // 淡出动画播完才真正移除方块
-        if (elapsed == FADE_START_DELAY + TardisDoorBlockEntity.FADE_DURATION) {
+        // DEMAT 轨道 185t 处 alpha=0 → 起飞后 30+185=215t 移除方块，
+        // 剩余 145t 为纯音效飞行段。
+        if (elapsed == FADE_START_DELAY + TardisFadeTracks.DEMAT_DURATION_TICKS) {
             TardisFlightEffects.removeExterior(server, data);
         }
-
         if (remaining > 0) {
             data.setStateTicks(remaining);
             return;

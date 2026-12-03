@@ -1,6 +1,7 @@
 package doctor_m.block.entity;
 
 import doctor_m.register.DMBlockEntities;
+import doctor_m.tardis.flight.TardisFadeTracks;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
@@ -18,9 +19,6 @@ import java.util.UUID;
 
 public class TardisDoorBlockEntity extends BlockEntity {
 
-    /** 淡入 / 淡出时长（tick）。 */
-    public static final int FADE_DURATION = 60;
-
     private Identifier appearanceId = null;
     private UUID tardisId = null;
     private boolean open = false;
@@ -30,10 +28,16 @@ public class TardisDoorBlockEntity extends BlockEntity {
     private BlockPos counterpartPos = null;
     private Direction counterpartFacing = Direction.NORTH;
 
-    // 淡入淡出状态
+    // 淡入淡出状态（脉冲轨道制）：
+    // 曲线与时长来自 TardisFadeTracks（DEMAT 185t / MAT 389t），不再是单一
+    // FADE_DURATION 的线性插值。仍是临时状态：不存盘，仅经 update tag 同步，
+    // 客户端本地递减 + 服务端同步递减，与旧架构一致。
+    /** 本次过渡的剩余 tick 倒计时；0 = 已结束或无过渡。 */
     private int fadeTicks = 0;
-    private float fadeFrom = 1f;
-    private float fadeTo = 1f;
+    /** 本次过渡的总时长；0 = 无过渡（默认完全不透明）。 */
+    private int fadeDuration = 0;
+    /** true = 淡出（DEMAT 轨道），false = 淡入（MAT 轨道）。 */
+    private boolean fadeOut = false;
 
     public TardisDoorBlockEntity(BlockPos pos, BlockState state) {
         super(DMBlockEntities.TARDIS_DOOR, pos, state);
@@ -41,7 +45,9 @@ public class TardisDoorBlockEntity extends BlockEntity {
 
     // ---- getter / setter ----
 
-    public Identifier getAppearance() { return appearanceId; }
+    public Identifier getAppearance() {
+        return appearanceId;
+    }
 
     public void setAppearance(Identifier id) {
         if (id == null ? appearanceId == null : id.equals(appearanceId)) return;
@@ -50,7 +56,9 @@ public class TardisDoorBlockEntity extends BlockEntity {
         syncToClient();
     }
 
-    public UUID getTardisId() { return tardisId; }
+    public UUID getTardisId() {
+        return tardisId;
+    }
 
     public void setTardisId(UUID id) {
         if (id == null ? tardisId == null : id.equals(tardisId)) return;
@@ -59,7 +67,9 @@ public class TardisDoorBlockEntity extends BlockEntity {
         syncToClient();
     }
 
-    public boolean isOpen() { return open; }
+    public boolean isOpen() {
+        return open;
+    }
 
     public void setOpen(boolean v) {
         if (this.open == v) return;
@@ -68,7 +78,9 @@ public class TardisDoorBlockEntity extends BlockEntity {
         syncToClient();
     }
 
-    public boolean isExterior() { return exterior; }
+    public boolean isExterior() {
+        return exterior;
+    }
 
     public void setExterior(boolean v) {
         if (this.exterior == v) return;
@@ -88,44 +100,58 @@ public class TardisDoorBlockEntity extends BlockEntity {
         syncToClient();
     }
 
-    public BlockPos getCounterpartPos() { return counterpartPos; }
+    public BlockPos getCounterpartPos() {
+        return counterpartPos;
+    }
 
-    public Direction getCounterpartFacing() { return counterpartFacing; }
+    public Direction getCounterpartFacing() {
+        return counterpartFacing;
+    }
 
     // ---- 淡入淡出 ----
 
-    public int getFadeTicks() { return fadeTicks; }
+    public int getFadeTicks() {
+        return fadeTicks;
+    }
 
-    /** 0~1，1 = 完全不透明，0 = 完全透明。 */
+    /**
+     * 0~1，1 = 完全不透明，0 = 完全透明。
+     *
+     * <p>激活中按轨道采样（fadeDuration - fadeTicks = 轨道内经过 tick）；
+     * 结束后停在轨道终点（淡出 0 / 淡入 1）；无过渡时默认全不透明。
+     */
     public float getFadeAlpha() {
-        if (fadeTicks <= 0) return fadeTo;
-        float t = 1f - (fadeTicks / (float) FADE_DURATION);
-        return fadeFrom + (fadeTo - fadeFrom) * t;
+        if (fadeDuration <= 0) return 1f;
+        if (fadeTicks <= 0) return fadeOut ? 0f : 1f;
+        int elapsed = fadeDuration - fadeTicks;
+        return fadeOut
+                ? TardisFadeTracks.dematAlpha(elapsed)
+                : TardisFadeTracks.matAlpha(elapsed);
     }
 
-    /** 淡出：1 → 0。 */
+    /** 淡出：DEMAT 脉冲轨道（27.5t 全实体保持 → 五次递进脉冲 → 185t 归零）。 */
     public void startFadeOut() {
-        this.fadeFrom = 1f;
-        this.fadeTo = 0f;
-        this.fadeTicks = FADE_DURATION;
+        this.fadeOut = true;
+        this.fadeDuration = TardisFadeTracks.DEMAT_DURATION_TICKS;
+        this.fadeTicks = this.fadeDuration;
         setChanged();
         syncToClient();
     }
 
-    /** 淡入：0 → 1。 */
+    /** 淡入：MAT 脉冲轨道（前 215t 隐身 → 镜像脉冲 → 389t 实体化）。 */
     public void startFadeIn() {
-        this.fadeFrom = 0f;
-        this.fadeTo = 1f;
-        this.fadeTicks = FADE_DURATION;
+        this.fadeOut = false;
+        this.fadeDuration = TardisFadeTracks.MAT_DURATION_TICKS;
+        this.fadeTicks = this.fadeDuration;
         setChanged();
         syncToClient();
     }
 
-    /** 取消过渡，停在完全不透明。 */
+    /** 取消过渡，回到完全不透明。 */
     public void clearFade() {
-        this.fadeFrom = 1f;
-        this.fadeTo = 1f;
         this.fadeTicks = 0;
+        this.fadeDuration = 0;
+        this.fadeOut = false;
         setChanged();
         syncToClient();
     }
@@ -139,21 +165,19 @@ public class TardisDoorBlockEntity extends BlockEntity {
 
     /**
      * 服务端每 tick 调用一次：推进同一份倒计时。
-     * 同步给客户端。若服务端不推进，{@code fadeTicks} 会永远停在
-     * {@link #FADE_DURATION}，之后任何一次同步（右键开关门、外观切换……）都会把
-     * 这份「开场淡入」重发给客户端 —— 表现就是每次开关门都重播一遍显形动画。
+     * 同步给客户端。若服务端不推进，{@code fadeTicks} 会永远停在轨道全长，
+     * 之后任何一次同步（右键开关门、外观切换……）都会把这份「开场淡入」
+     * 重发给客户端 —— 表现就是每次开关门都重播一遍显形动画。
      *
-     * <p>走到 0 时把 {@code fadeFrom} 归一到 {@code fadeTo}，让状态彻底变成中性：
-     * 此后同步出去的永远是「无过渡」，不会再有残留动画。
-     *
-     * <p>这里<b>不发网络包</b>：客户端自己也在递减，两边最终都会到 0；
+     * <p>走到 0 时无需归一化：{@link #getFadeAlpha()} 在 {@code fadeTicks == 0}
+     * 时直接返回轨道终点值（淡出 0 / 淡入 1），状态天然中性。
+     * 这里<b>不发网络包</b>：客户端自己也在递减，两边最终都会到 0；
      * 下一次自然同步时带出去的已经是中性值。
      */
     public void serverTick() {
         if (fadeTicks <= 0) return;
         fadeTicks--;
         if (fadeTicks == 0) {
-            fadeFrom = fadeTo;
             setChanged();
         }
     }
@@ -164,7 +188,7 @@ public class TardisDoorBlockEntity extends BlockEntity {
     protected void saveAdditional(ValueOutput output) {
         super.saveAdditional(output);
         if (appearanceId != null) output.putString("appearance", appearanceId.toString());
-        if (tardisId != null)      output.putString("tardis_id", tardisId.toString());
+        if (tardisId != null) output.putString("tardis_id", tardisId.toString());
         output.putBoolean("open", open);
         output.putBoolean("exterior", exterior);
         if (counterpartPos != null) {
@@ -179,19 +203,16 @@ public class TardisDoorBlockEntity extends BlockEntity {
     @Override
     protected void loadAdditional(ValueInput input) {
         super.loadAdditional(input);
-
         String app = input.getStringOr("appearance", "");
         if (!app.isEmpty()) appearanceId = Identifier.tryParse(app);
-
         String tid = input.getStringOr("tardis_id", "");
         if (!tid.isEmpty()) {
-            try { tardisId = UUID.fromString(tid); }
-            catch (IllegalArgumentException ignored) {}
+            try {
+                tardisId = UUID.fromString(tid);
+            } catch (IllegalArgumentException ignored) {}
         }
-
         open = input.getBooleanOr("open", false);
         exterior = input.getBooleanOr("exterior", false);
-
         counterpartFacing = Direction.byName(input.getStringOr("counterpart_facing", "north"));
         if (counterpartFacing == null) counterpartFacing = Direction.NORTH;
         int cx = input.getIntOr("counterpart_x", Integer.MIN_VALUE);
@@ -203,11 +224,11 @@ public class TardisDoorBlockEntity extends BlockEntity {
         } else {
             counterpartPos = null;
         }
-
-        // ★ 客户端从 update tag 读到 fade 状态；磁盘加载时这些 key 不存在，用默认值
+        // ★ 客户端从 update tag 读到 fade 状态；磁盘加载时这些 key 不存在，
+        // 用默认值（无过渡 → 完全不透明）。
         fadeTicks = input.getIntOr("fade_ticks", 0);
-        fadeFrom  = input.getFloatOr("fade_from", 1f);
-        fadeTo    = input.getFloatOr("fade_to", 1f);
+        fadeDuration = input.getIntOr("fade_duration", 0);
+        fadeOut = input.getBooleanOr("fade_out", false);
     }
 
     // ---- 同步（网络） ----
@@ -216,7 +237,7 @@ public class TardisDoorBlockEntity extends BlockEntity {
     public CompoundTag getUpdateTag(HolderLookup.Provider registries) {
         CompoundTag tag = new CompoundTag();
         if (appearanceId != null) tag.putString("appearance", appearanceId.toString());
-        if (tardisId != null)      tag.putString("tardis_id", tardisId.toString());
+        if (tardisId != null) tag.putString("tardis_id", tardisId.toString());
         tag.putBoolean("open", open);
         tag.putBoolean("exterior", exterior);
         if (counterpartPos != null) {
@@ -226,8 +247,8 @@ public class TardisDoorBlockEntity extends BlockEntity {
             tag.putString("counterpart_facing", counterpartFacing.getName());
         }
         tag.putInt("fade_ticks", fadeTicks);
-        tag.putFloat("fade_from", fadeFrom);
-        tag.putFloat("fade_to", fadeTo);
+        tag.putInt("fade_duration", fadeDuration);
+        tag.putBoolean("fade_out", fadeOut);
         return tag;
     }
 

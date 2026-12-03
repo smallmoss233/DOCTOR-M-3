@@ -63,26 +63,22 @@ public final class TardisFlightEffects {
     }
 
     /**
-     * 降落/坠机开始时：在（已结算的）落点放置外壳门，并启动淡入。
+     * 降落/坠机开始时：在（已结算的）落点放置外壳门，并按 MAT 脉冲轨道淡入。
      *
-     * <p>提前放置是为了让门在 20 秒的 MAT 音效期间逐渐显形，而不是音效播完才突然出现。
+     * <p>提前放置是为了让外壳在 MAT 音效期间逐渐显形——且前 10.75s 完全不可见
+     * （参考动画设定），随后脉冲式实体化，19.45s 完全实体。
      */
     public static void placeExterior(MinecraftServer server, TardisData data) {
         ServerLevel level = server.getLevel(data.exteriorDim());
         if (level == null) return;
-
         BlockPos lower = data.exteriorPos();
         Direction facing = data.exteriorFacing();
-
         BlockState lowerState = DMBlocks.TARDIS_EXTERIOR.defaultBlockState()
                 .setValue(AbstractTardisDoorBlock.HALF, DoubleBlockHalf.LOWER)
                 .setValue(AbstractTardisDoorBlock.FACING, facing)
                 .setValue(AbstractTardisDoorBlock.OPEN, false);
-
         level.setBlock(lower, lowerState, 3);
-        level.setBlock(lower.above(),
-                lowerState.setValue(AbstractTardisDoorBlock.HALF, DoubleBlockHalf.UPPER), 3);
-
+        level.setBlock(lower.above(), lowerState.setValue(AbstractTardisDoorBlock.HALF, DoubleBlockHalf.UPPER), 3);
         if (level.getBlockEntity(lower) instanceof TardisDoorBlockEntity be) {
             be.setTardisId(data.id());
             be.setAppearance(data.appearanceId());
