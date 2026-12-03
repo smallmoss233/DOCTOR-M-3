@@ -35,7 +35,7 @@ public final class TardisFlightCommands {
 
         if (tier > 0) {
             data.setParkingBrake(false);
-            if (data.state() == TardisState.LANDED) {
+            if (data.state() == TardisState.STANDBY) {
                 if (!TardisManager.startTakeoff(source.getServer(), data)) {
                     source.sendFailure(Component.translatable("doctor_m.command.tardis.fly.fail"));
                     return 0;

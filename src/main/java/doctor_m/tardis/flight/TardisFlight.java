@@ -107,7 +107,8 @@ public final class TardisFlight {
 
     public static boolean startTakeoff(MinecraftServer server, TardisData data) {
         if (data.isInteriorChanging()) return false;
-        if (data.state() != TardisState.LANDED) return false;
+        // 仅待机（通电且已着陆）可起飞：关机、飞行相位、换内饰中一律拒绝。
+        if (data.state() != TardisState.STANDBY) return false;
 
         TardisDoorManager.setDoorOpen(server, data, false);
         data.setState(TardisState.TAKEOFF, TAKEOFF_TICKS);
@@ -163,8 +164,6 @@ public final class TardisFlight {
         if (elapsed == FADE_START_DELAY) {
             TardisFlightEffects.startFadeOut(server, data);
         }
-        // DEMAT 轨道 185t 处 alpha=0 → 起飞后 30+185=215t 移除方块，
-        // 剩余 145t 为纯音效飞行段。
         if (elapsed == FADE_START_DELAY + TardisFadeTracks.DEMAT_DURATION_TICKS) {
             TardisFlightEffects.removeExterior(server, data);
         }
@@ -191,7 +190,7 @@ public final class TardisFlight {
             data.setStateTicks(remaining);
             return;
         }
-        TardisFlightEffects.playSound(server, data, DMSounds.FLY, 0.8f, 1.0f);
+        TardisFlightEffects.playInteriorSound(server, data, DMSounds.FLY, 0.8f, 1.0f);
         data.setStateTicks(FLYING_SOUND_INTERVAL);
     }
 
@@ -201,7 +200,7 @@ public final class TardisFlight {
             data.setStateTicks(remaining);
             return;
         }
-        data.setState(TardisState.LANDED, 0);
+        data.setState(TardisState.STANDBY, 0);
         data.setThrottle(0);
         TardisManager.getRegistry(server).setDirty();
     }

@@ -50,7 +50,7 @@ public final class TardisInteriorManager {
         if (newId == null) return false;
         if (data.isInteriorChanging()) return false;
         if (!data.interiorBuilt()) return false;
-        if (data.state() != TardisState.LANDED) return false;
+        if (data.state() != TardisState.STANDBY) return false;
         if (newId.equals(data.interiorId())) return false;
 
         Identifier templateId = interiorTemplateId(newId);

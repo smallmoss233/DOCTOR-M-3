@@ -38,7 +38,7 @@ public final class ThrottleBehavior implements ControlBehavior {
 
         // 2. 从 0 → 正数 且处于 LANDED → 触发起飞
         //    驻车制动拉起时禁止起飞（油门仍然记录，松开制动后按 ParkingBrakeBehavior 处理）
-        if (oldTier == 0 && newTier > 0 && data.state() == TardisState.LANDED) {
+        if (oldTier == 0 && newTier > 0 && data.state() == TardisState.STANDBY) {
             if (data.parkingBrake()) return;
             TardisManager.startTakeoff(server, data);
             return;

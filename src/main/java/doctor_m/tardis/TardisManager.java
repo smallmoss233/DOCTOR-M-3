@@ -205,20 +205,16 @@ public final class TardisManager {
         // 避免每个 tick 都 List.copyOf 一份注册表。
         Collection<TardisData> registered = getRegistry(server).all();
         if (registered.isEmpty()) return;
-
         for (TardisData data : List.copyOf(registered)) {
             if (data.isInteriorChanging()) {
                 TardisInteriorManager.tickInteriorChange(server, data);
             }
-            if (data.state() != TardisState.LANDED) {
+            if (data.state().isFlightPhase()) {
                 TardisFlight.tick(server, data);
             }
-
-            // 飞行中或正在更换内饰时，内饰维度不能被当作“闲置”卸载：
-            // 玩家可能暂时不在里面，但 TARDIS 本身还在运转。
-            if (data.state() != TardisState.LANDED || data.isInteriorChanging()) {
-                DynamicDimensionManager.noteIdleEnd(
-                        ResourceKey.create(Registries.DIMENSION, DimensionTemplate.dimensionIdFor(data.id())));
+            if (data.state().isFlightPhase() || data.isInteriorChanging()) {
+                DynamicDimensionManager.noteIdleEnd(ResourceKey.create(
+                        Registries.DIMENSION, DimensionTemplate.dimensionIdFor(data.id())));
             }
         }
     }

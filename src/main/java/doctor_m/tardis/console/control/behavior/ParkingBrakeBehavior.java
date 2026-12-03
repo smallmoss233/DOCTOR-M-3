@@ -42,7 +42,7 @@ public final class ParkingBrakeBehavior implements ControlBehavior {
         }
 
         // 落地 + 油门已推起 + 松开制动 → 立即起飞
-        if (!engaged && data.state() == TardisState.LANDED && data.throttle() > 0) {
+        if (!engaged && data.state() == TardisState.STANDBY && data.throttle() > 0) {
             TardisManager.startTakeoff(server, data);
         }
     }

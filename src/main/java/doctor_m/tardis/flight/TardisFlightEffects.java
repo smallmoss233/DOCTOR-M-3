@@ -87,24 +87,28 @@ public final class TardisFlightEffects {
         }
     }
 
-    // =========================================================
-    //                      音效
-    // =========================================================
+    /**
+     * 只在内饰播放音效 —— 外部完全听不到（如飞行循环声：外壳已收起，
+     * 声音不该凭空出现在落点上空）。
+     */
+    public static void playInteriorSound(MinecraftServer server, TardisData data,
+                                         SoundEvent sound, float volume, float pitch) {
+        ServerLevel interior = TardisManager.getInteriorLevel(server, data);
+        if (interior == null) return;
+        BlockPos c = data.interiorPos();
+        interior.playSound(null, c.getX() + 0.5, c.getY() + 1.0, c.getZ() + 0.5,
+                sound, SoundSource.BLOCKS, volume, pitch);
+    }
 
     /**
-     * 在 TARDIS 的内外两侧同时播放音效。
+     * 在 TARDIS 的内外两侧同时播放音效（DEMAT / MAT 等标志性声音）。
      *
      * <p>用 {@code exteriorPos} 而非"外壳方块是否存在"决定外声位置 —— 起飞拆壳之后
      * 方块已经不在了，但音效还要继续跟着 TARDIS 的实际坐标走。
      */
     public static void playSound(MinecraftServer server, TardisData data,
                                  SoundEvent sound, float volume, float pitch) {
-        ServerLevel interior = TardisManager.getInteriorLevel(server, data);
-        if (interior != null) {
-            BlockPos c = data.interiorPos();
-            interior.playSound(null, c.getX() + 0.5, c.getY() + 1.0, c.getZ() + 0.5,
-                    sound, SoundSource.BLOCKS, volume, pitch);
-        }
+        playInteriorSound(server, data, sound, volume, pitch);
 
         if (data.exteriorDim() != null && data.exteriorPos() != null) {
             ServerLevel exterior = server.getLevel(data.exteriorDim());
