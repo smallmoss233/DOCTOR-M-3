@@ -65,10 +65,12 @@ public class TardisConsoleBlock extends Block implements EntityBlock {
     }
 
     @Override
-    protected boolean useShapeForLightOcclusion(BlockState state) { return true; }
+    protected boolean useShapeForLightOcclusion(BlockState state) {
+        return true;
+    }
 
     // ----------------------------------------------------------------
-    //   放置
+    // 放置
     // ----------------------------------------------------------------
 
     @Override
@@ -84,33 +86,32 @@ public class TardisConsoleBlock extends Block implements EntityBlock {
         if (!(level instanceof ServerLevel sl)) return;
         MinecraftServer server = sl.getServer();
         if (server == null) return;
-
+        // 塔迪斯维度外 → 纯装饰，不绑定。
+        // 注意：结构模板放置（内饰生成）不走本方法，由 TardisInteriorLoader 统一重绑。
         UUID id = TardisManager.tardisIdFromDimension(sl.dimension());
-        if (id == null) return;  // 塔迪斯外 → 装饰品
-
+        if (id == null) return;
         if (level.getBlockEntity(pos) instanceof TardisConsoleBlockEntity be) {
             be.setTardisId(id);
         }
     }
 
     // ----------------------------------------------------------------
-    //   右键：无行为
+    // 右键：无行为
     // ----------------------------------------------------------------
-    //  起飞 / 降落改由控件实体驱动（油门等控件 + ControlBehavior），
-    //  方块本体不处理交互。不复写 useWithoutItem —— 默认即 PASS。
+    // 起飞 / 降落改由控件实体驱动（油门等控件 + ControlBehavior），
+    // 方块本体不处理交互。不复写 useWithoutItem —— 默认即 PASS。
 
     // ----------------------------------------------------------------
-    //   移除
+    // 移除
     // ----------------------------------------------------------------
 
     @Override
-    protected void affectNeighborsAfterRemoval(BlockState state, ServerLevel level,
-                                               BlockPos pos, boolean movedByPiston) {
+    protected void affectNeighborsAfterRemoval(BlockState state, ServerLevel level, BlockPos pos, boolean movedByPiston) {
         // 目前什么都不做；Phase 3 里清理控件实体
     }
 
     // ----------------------------------------------------------------
-    //   旋转 / 镜像
+    // 旋转 / 镜像
     // ----------------------------------------------------------------
 
     @Override
@@ -124,7 +125,7 @@ public class TardisConsoleBlock extends Block implements EntityBlock {
     }
 
     // ----------------------------------------------------------------
-    //   BlockEntity
+    // BlockEntity
     // ----------------------------------------------------------------
 
     @Override

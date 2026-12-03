@@ -16,10 +16,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.entity.EntityTypeTest;
-
 import java.util.*;
 
 public final class TardisInteriorManager {
+
     private static final int CLEAR_FALLBACK = 64;
     private static final int SWAP_LOCK_DELAY_TICKS = 40;
     /** 每 tick 最多清除多少个方块，避免更换内饰时单帧卡顿。 */
@@ -59,9 +59,9 @@ public final class TardisInteriorManager {
         ServerLevel level = TardisManager.getInteriorLevel(server, data);
         if (level != null) {
             for (ServerPlayer p : level.players()) {
-                p.sendSystemMessage(Component.translatable("doctor_m.tardis.interior.changing").withStyle(ChatFormatting.GOLD));
+                p.sendSystemMessage(Component.translatable("doctor_m.tardis.interior.changing")
+                        .withStyle(ChatFormatting.GOLD));
             }
-
             if (!level.players().isEmpty()) {
                 TardisDoorManager.setDoorOpen(server, data, true);
             }
@@ -81,7 +81,6 @@ public final class TardisInteriorManager {
     public static void tickInteriorChange(MinecraftServer server, TardisData data) {
         ServerLevel level = TardisManager.getInteriorLevel(server, data);
         if (level == null) return;
-        
         if (!level.players().isEmpty()) return;
 
         if (data.interiorSwapDelay() == 0) {
@@ -89,7 +88,6 @@ public final class TardisInteriorManager {
             data.setInteriorSwapDelay(SWAP_LOCK_DELAY_TICKS);
             return;
         }
-
         data.setInteriorSwapDelay(data.interiorSwapDelay() - 1);
         if (data.interiorSwapDelay() > 0) return;
 
@@ -104,6 +102,10 @@ public final class TardisInteriorManager {
     private static void startInteriorSwap(MinecraftServer server, TardisData data, ServerLevel level) {
         Identifier newId = data.pendingInteriorId();
         if (newId == null) return;
+        // 已有清空任务在跑就不再重复入队：tickInteriorChange 每隔一段延迟会
+        // 重新进到这里，重复扫描只会让队列里堆满重复坐标、白白翻倍处理量
+        Deque<BlockPos> existing = CLEAR_QUEUE.get(data.id());
+        if (existing != null && !existing.isEmpty()) return;
 
         BlockPos min = data.swapClearMin();
         BlockPos max = data.swapClearMax();
@@ -112,18 +114,17 @@ public final class TardisInteriorManager {
             min = region[0];
             max = region[1];
         }
-
         Deque<BlockPos> queue = CLEAR_QUEUE.computeIfAbsent(data.id(), k -> new ArrayDeque<>());
+        // betweenClosed 的迭代器每步都复用同一个 MutableBlockPos 游标 ——
+        // 必须做 immutable 拷贝，否则队列里全是同一坐标，旧内饰清不干净
         for (BlockPos p : BlockPos.betweenClosed(min, max)) {
             if (!level.getBlockState(p).isAir()) {
-                queue.addLast(p);
+                queue.addLast(p.immutable());
             }
         }
-
         // 先落定“正在更换”状态，避免被当成已完成的内饰继续用
         data.setInteriorBuilt(false);
         TardisManager.getRegistry(server).put(data);
-
         if (queue.isEmpty()) {
             finishInteriorSwap(server, data, level);
         }
@@ -132,7 +133,6 @@ public final class TardisInteriorManager {
     /** 每 tick 处理清空队列：每个 TARDIS 最多清 CLEAR_PER_TICK 个方块。 */
     public static void tickClearInterior(MinecraftServer server) {
         if (CLEAR_QUEUE.isEmpty()) return;
-
         for (var entry : new ArrayList<>(CLEAR_QUEUE.entrySet())) {
             UUID tardisId = entry.getKey();
             Deque<BlockPos> queue = entry.getValue();
@@ -140,20 +140,17 @@ public final class TardisInteriorManager {
                 CLEAR_QUEUE.remove(tardisId);
                 continue;
             }
-
             TardisData data = TardisManager.get(server, tardisId);
             if (data == null) {
                 queue.clear();
                 CLEAR_QUEUE.remove(tardisId);
                 continue;
             }
-
             ServerLevel level = TardisManager.getInteriorLevel(server, data);
             if (level == null) {
                 // 维度还没加载，稍后再试
                 continue;
             }
-
             int budget = CLEAR_PER_TICK;
             while (budget-- > 0 && !queue.isEmpty()) {
                 BlockPos p = queue.pollFirst();
@@ -163,7 +160,6 @@ public final class TardisInteriorManager {
                             Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
                 }
             }
-
             if (queue.isEmpty()) {
                 CLEAR_QUEUE.remove(tardisId);
                 finishInteriorSwap(server, data, level);
@@ -174,7 +170,6 @@ public final class TardisInteriorManager {
     private static void finishInteriorSwap(MinecraftServer server, TardisData data, ServerLevel level) {
         discardControlEntities(level);
         data.clearSpareDoors();
-
         Identifier newId = data.pendingInteriorId();
         data.setInteriorId(newId);
         data.endInteriorChange();
@@ -182,20 +177,22 @@ public final class TardisInteriorManager {
 
         BlockPos[] newRegion = interiorRegion(server, newId);
         clearRegion(level, newRegion[0], newRegion[1]);
-
         TardisInteriorLoader.build(server, level, data);
 
         TardisDoorManager.setDoorOpen(server, data, true);
         TardisManager.getRegistry(server).put(data);
 
-        ServerPlayer owner = data.owner() == null ? null : server.getPlayerList().getPlayer(data.owner());
+        ServerPlayer owner = data.owner() == null ? null
+                : server.getPlayerList().getPlayer(data.owner());
         if (owner != null) {
-            owner.sendSystemMessage(Component.translatable("doctor_m.tardis.interior.completed").withStyle(ChatFormatting.GOLD));
+            owner.sendSystemMessage(Component.translatable("doctor_m.tardis.interior.completed")
+                    .withStyle(ChatFormatting.GOLD));
         }
     }
 
     private static BlockPos[] interiorRegion(MinecraftServer server, Identifier interiorId) {
-        var template = server.getStructureTemplateManager().get(interiorTemplateId(interiorId)).orElse(null);
+        var template = server.getStructureTemplateManager()
+                .get(interiorTemplateId(interiorId)).orElse(null);
         if (template == null) {
             return new BlockPos[]{
                     new BlockPos(-CLEAR_FALLBACK, 0, -CLEAR_FALLBACK),
@@ -203,7 +200,8 @@ public final class TardisInteriorManager {
             };
         }
         Vec3i size = template.getSize();
-        BlockPos origin = new BlockPos(-size.getX() / 2, TardisInteriorLoader.BASE_Y, -size.getZ() / 2);
+        BlockPos origin = new BlockPos(
+                -size.getX() / 2, TardisInteriorLoader.BASE_Y, -size.getZ() / 2);
         return new BlockPos[]{
                 origin,
                 origin.offset(size.getX() - 1, size.getY() - 1, size.getZ() - 1)
@@ -221,10 +219,12 @@ public final class TardisInteriorManager {
     }
 
     private static void discardControlEntities(ServerLevel level) {
-        level.getEntities(EntityTypeTest.forClass(ConsoleControlEntity.class), c -> true).forEach(net.minecraft.world.entity.Entity::discard);
+        level.getEntities(EntityTypeTest.forClass(ConsoleControlEntity.class), c -> true)
+                .forEach(net.minecraft.world.entity.Entity::discard);
     }
 
     private static Identifier interiorTemplateId(Identifier interiorId) {
-        return Identifier.fromNamespaceAndPath(interiorId.getNamespace(), "interior/" + interiorId.getPath());
+        return Identifier.fromNamespaceAndPath(
+                interiorId.getNamespace(), "interior/" + interiorId.getPath());
     }
 }

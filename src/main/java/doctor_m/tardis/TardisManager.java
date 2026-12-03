@@ -3,6 +3,7 @@ package doctor_m.tardis;
 import doctor_m.stp.StpServerState;
 import doctor_m.tardis.console.control.ConsoleControlEntity;
 import doctor_m.tardis.console.control.ControlTypes;
+import doctor_m.tardis.console.control.behavior.LandingFacingBehavior;
 import doctor_m.tardis.data.TardisData;
 import doctor_m.tardis.data.TardisRegistryData;
 import doctor_m.tardis.data.TardisState;
@@ -134,7 +135,7 @@ public final class TardisManager {
                 interiorPos, exteriorFacing, List.of()
         );
         data.setInteriorBuilt(false);
-        data.setTier(ControlTypes.LANDING_FACING.id(), doctor_m.tardis.console.control.behavior.LandingFacingBehavior.tierOf(exteriorFacing));
+        data.setTier(ControlTypes.LANDING_FACING.id(), LandingFacingBehavior.tierOf(exteriorFacing));
 
         getRegistry(server).put(data);
         TardisInteriorManager.ensureInterior(server, data);
@@ -201,8 +202,7 @@ public final class TardisManager {
     }
 
     public static void tickAll(MinecraftServer server) {
-        // 绝大多数服务器上一台 TARDIS 都没有 / 全都停着。先做零分配的空表判断，
-        // 避免每个 tick 都 List.copyOf 一份注册表。
+        TardisInteriorManager.tickClearInterior(server);
         Collection<TardisData> registered = getRegistry(server).all();
         if (registered.isEmpty()) return;
         for (TardisData data : List.copyOf(registered)) {
