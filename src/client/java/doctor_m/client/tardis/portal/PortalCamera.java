@@ -2,12 +2,13 @@ package doctor_m.client.tardis.portal;
 
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.renderpearl.api.GpuFormat;
-import com.mojang.renderpearl.api.textures.GpuTextureView;
 import doctor_m.client.tardis.portal.PortalDoorHole.DoorHole;
 import net.minecraft.core.Direction;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+
+import java.util.List;
 
 /**
  * 穿门视角域：虚拟相机 + 钉洞视锥 + 离屏渲染目标。
@@ -51,14 +52,6 @@ public final class PortalCamera {
         double u = rel.dot(rA);
         double v = rel.dot(WORLD_UP);
 
-        // 映射约定 —— 由 TardisTeleporter 推导（终审依据）：
-        // interiorFacing == exteriorFacing == F（TardisManager.createNewTardis），
-        // computeTeleportYRot 给出 yaw' = yaw + 180°，
-        // 即穿门映射 = 绕竖直轴 180° 旋转：(u,v,w) → (-u, +v, -w)。
-        // 两门正面同向（都朝玩家使用侧），rB 与 rA 为同一世界方向向量，
-        // 故相机位置 = remoteCenter - rA·u + up·v - F·w。
-        // forward 恒为 remoteFacing：视锥钉洞方案下图像只取决于相机位置，
-        // 朝向不影响合成正确性（Frustum 与 viewMatrix 用同一 basis，自洽）。
         this.position = remoteCenter
                 .add(rB.scale(-u))
                 .add(WORLD_UP.scale(v))
@@ -84,6 +77,22 @@ public final class PortalCamera {
         return new Vec3(dir.getStepX(), dir.getStepY(), dir.getStepZ());
     }
 
+    /** 门平面点的穿门映射——与构造器里相机位置同一套 180° 旋转约定，供可见多边形换侧用。 */
+    public static Vec3 mapThroughPortal(DoorHole localHole, Direction localFacing,
+                                        DoorHole remoteHole, Direction remoteFacing, Vec3 p) {
+        Vec3 localCenter = centerOf(localHole);
+        Vec3 remoteCenter = centerOf(remoteHole);
+        Vec3 fA = dirVec(localFacing);
+        Vec3 fB = dirVec(remoteFacing);
+        Vec3 rA = dirVec(localFacing.getClockWise());
+        Vec3 rB = dirVec(remoteFacing.getClockWise());
+        Vec3 rel = p.subtract(localCenter);
+        return remoteCenter
+                .add(rB.scale(-rel.dot(rA)))
+                .add(WORLD_UP.scale(rel.dot(WORLD_UP)))
+                .add(fB.scale(-rel.dot(fA)));
+    }
+
     // =========================================================================
     // 嵌套：钉洞视锥（原 PortalFrustum）
     // =========================================================================
@@ -101,57 +110,43 @@ public final class PortalCamera {
         /** 玩家贴门到这个距离以内就停渲（穿门语义，fade 会盖住） */
         private static final float MIN_PLANE_DIST = 0.02f;
 
-        public Frustum(PortalCamera cam, DoorHole remoteHole, float far) {
-            this(cam.position, cam.forward, cam.right, cam.up, remoteHole, far);
-        }
-
-        public Frustum(Vec3 camPos, Vec3 camForward, Vec3 camRight, Vec3 camUp,
-                       DoorHole remoteHole, float far) {
-            Vec3 tl = remoteHole.tl();
-            Vec3 tr = remoteHole.tr();
-            Vec3 br = remoteHole.br();
-            Vec3 bl = remoteHole.bl();
-
-            Matrix4f view = new Matrix4f().setLookAt(
-                    (float) camPos.x, (float) camPos.y, (float) camPos.z,
-                    (float) (camPos.x + camForward.x),
-                    (float) (camPos.y + camForward.y),
-                    (float) (camPos.z + camForward.z),
-                    (float) camUp.x, (float) camUp.y, (float) camUp.z);
-
-            Vec3 holeCenter = tl.add(tr).add(br).add(bl).scale(0.25);
-            Vec3 fwd = new Vec3(camForward.x, camForward.y, camForward.z);
-            float planeDist = (float) holeCenter.subtract(camPos).dot(fwd);
-            if (planeDist < MIN_PLANE_DIST) {
+        /**
+         * 按"屏幕可见多边形"钉扎的视锥：只覆盖玩家实际看得到的那片门洞。
+         * poly = 对侧门平面上的凸多边形（本地可见多边形经 mapThroughPortal 映射，≤9 顶点）。
+         * 密度恒≈1 的根源：虚拟相机正对门平面 → 平面↔近平面是仿射对应，
+         * 钉住 poly 的近平面包围盒 = FBO 恰好覆盖 poly 的门坐标包围矩形。
+         */
+        public Frustum(PortalCamera cam, List<Vec3> poly, DoorHole remoteHole, float far) {
+            Vec3 holeCenter = centerOf(remoteHole);
+            float planeDist = (float) holeCenter.subtract(cam.position).dot(cam.forward);
+            if (planeDist < MIN_PLANE_DIST || poly.size() < 3) {
                 this.projectionMatrix = new Matrix4f();
                 this.valid = false;
                 return;
             }
-
+            Matrix4f view = cam.viewMatrix;
             float near = planeDist - NEAR_BACKOFF;
             float farClamped = Math.max(far, near + 0.01f);
-
             float left = Float.POSITIVE_INFINITY, right = Float.NEGATIVE_INFINITY;
             float bottom = Float.POSITIVE_INFINITY, top = Float.NEGATIVE_INFINITY;
-            Vec3[] corners = { tl, tr, br, bl };
-            for (Vec3 corner : corners) {
-                Vector3f v = view.transformPosition(corner.toVector3f());
-
-                // 角点落在 near 之上（即相机已贴近/穿过门平面）→ 作废
-                if (-v.z <= near) {
+            Vector3f v = new Vector3f();
+            for (Vec3 corner : poly) {
+                view.transformPosition(v.set((float) corner.x, (float) corner.y, (float) corner.z));
+                if (-v.z <= near) { // 顶点都在门平面上，防御性检查
                     this.projectionMatrix = new Matrix4f();
                     this.valid = false;
                     return;
                 }
-
                 float px = v.x * near / -v.z;
                 float py = v.y * near / -v.z;
-                if (px < left)  left = px;
+                if (px < left) left = px;
                 if (px > right) right = px;
                 if (py < bottom) bottom = py;
-                if (py > top)    top = py;
+                if (py > top) top = py;
             }
-
+            // 贴边掠射时某轴可能退化为零跨度 → 除零 NaN，夹最小跨度
+            if (right - left < 1e-4f) right = left + 1e-4f;
+            if (top - bottom < 1e-4f) top = bottom + 1e-4f;
             this.projectionMatrix = frustumReversedZ(left, right, bottom, top, near, farClamped);
             this.valid = true;
         }
@@ -183,18 +178,26 @@ public final class PortalCamera {
                     GpuFormat.RGBA8_UNORM, GpuFormat.D32_FLOAT);
         }
 
+        /**
+         * 带迟滞的尺寸调整。TextureTarget.resize = 销毁重建纹理，很贵：
+         * 需求落在 [当前×0.75, 当前] 内不动（走路/摇晃的边界抖动不触发重分配）；
+         * 增长按需求×1.3 预占——逼近门时需求连续上涨，不预占就是每 4cm 一次重分配。
+         * FBO 比需求大只意味着轻度过采样（更锐），映射自洽不受影响。
+         */
         public void resize(int width, int height) {
-            if (target.width != width || target.height != height) {
-                target.resize(width, height);
+            if (width <= target.width && height <= target.height
+                    && width >= target.width * 3 / 4 && height >= target.height * 3 / 4) {
+                return;
             }
+            int gw = Math.min(4096, Math.max(128, (width * 13 / 10 + 63) / 64 * 64));
+            int gh = Math.min(4096, Math.max(128, (height * 13 / 10 + 63) / 64 * 64));
+            target.resize(gw, gh);
         }
+
+        public int width() { return target.width; }
+        public int height() { return target.height; }
 
         public TextureTarget getTarget() { return target; }
-
-        /** 注意：26.3 的 getColorTextureView() 实际是 @Nullable，destroy() 后为 null。 */
-        public GpuTextureView getColorTextureView() {
-            return target.getColorTextureView();
-        }
 
         public void destroy() {
             target.destroyBuffers();

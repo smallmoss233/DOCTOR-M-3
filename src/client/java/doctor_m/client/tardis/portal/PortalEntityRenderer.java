@@ -1,6 +1,9 @@
 package doctor_m.client.tardis.portal;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.ByteBufferBuilder;
+import com.mojang.blaze3d.vertex.MeshData;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.commands.RenderPass;
@@ -56,33 +59,19 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class PortalEntityRenderer {
     private static final Logger LOGGER = LoggerFactory.getLogger(PortalEntityRenderer.class);
-    private PortalEntityRenderer() {}
-
     private static final double RENDER_RADIUS = 24.0;
-    private static final PortalMesher.PortalBeCollector SUBMIT_BRIDGE =
-            new PortalMesher.PortalBeCollector();
+    private static final PortalMesher.PortalBeCollector SUBMIT_BRIDGE = new PortalMesher.PortalBeCollector();
     private static final Set<UUID> REPORTED = ConcurrentHashMap.newKeySet();
 
-    /**
-     * 预备入口：在离屏 RenderPass 打开之前调用。
-     * 实体列表由调用方（PortalViewManager）取一次传入，prepare/render 两阶段复用同一份快照。
-     */
-    public static void prepareLive(ClientLevel prepared, List<Entity> entities, BlockPos anchor,
-                                   CameraRenderState camera, float skyFactor) {
-        renderLive(prepared, entities, anchor, null, camera, true, skyFactor);
-    }
+    private PortalEntityRenderer() {}
 
     /**
-     * 在离屏 RenderPass 内调用：把锚点周围实体的本帧渲染输出烘焙并绘入 FBO。
-     * 必须在网格 pass 之后、pass 关闭之前。prepareOnly=true 时 pass 可为 null。
-     *
-     * <p>entities 由调用方传入（StpClientState.injectedEntitiesFor 的单次快照）——
-     * 修掉旧版在方法内部每次调用 injectedEntitiesFor 造成的
-     * "每门每帧 prepare+render 各一次 List.copyOf 全量拷贝"。
+     * pass 外：一次完整提取+捕获。旧版 prepareOnly 和 render 各跑一遍完整管线
+     * （extractEntity + submit ×2/帧/门）——动画计算是实体路径最贵的一步，白算一遍。
+     * 返回按 RT 分组的 quad，渲染阶段直接消费。纹理首传仍在此完成（RenderPearl 约束）。
      */
-    public static void renderLive(ClientLevel prepared, List<Entity> entities, BlockPos anchor,
-                                  RenderPass pass, CameraRenderState camera,
-                                  boolean prepareOnly, float skyFactor) {
+    public static Map<RenderType, List<PortalMesh.Quad>> prepareLive(
+            ClientLevel prepared, List<Entity> entities, BlockPos anchor, CameraRenderState camera) {
         Minecraft mc = Minecraft.getInstance();
         EntityRenderDispatcher dispatcher = mc.getEntityRenderDispatcher();
         float partialTick = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
@@ -98,46 +87,94 @@ public final class PortalEntityRenderer {
                 EntityRenderer renderer = dispatcher.getRenderer(e);
                 if (renderer == null) continue;
                 EntityRenderState state = dispatcher.extractEntity(e, partialTick);
-                if (state == null) continue;   // 越界/渲染器缺失时 submit(null) 会 NPE
+                if (state == null) continue;
                 PoseStack pose = new PoseStack();
                 pose.translate(e.getX(), e.getY(), e.getZ());
                 renderer.submit(state, pose, SUBMIT_BRIDGE, camera);
             } catch (Throwable t) {
-                collector.abortPending();      // 丢弃半顶点，防污染 RT 分组
+                collector.abortPending();
                 if (REPORTED.add(e.getUUID())) {
                     LOGGER.error("Portal live entities: failed to bake {} at {}", e.getType(), e.blockPosition(), t);
                 }
             }
         }
-        for (Map.Entry<RenderType, List<PortalMesh.Quad>> group : collector.drainTypeQuads().entrySet()) {
-            drawGroup(pass, group.getKey(), group.getValue(), prepareOnly, skyFactor);
+        Map<RenderType, List<PortalMesh.Quad>> groups = collector.drainTypeQuads();
+        for (RenderType rt : groups.keySet()) {
+            if (RenderSystem.getCompiledPipeline(rt.pipeline()) != null) {
+                rt.prepare();   // 纹理在无 pass 环境完成首传
+            }
+        }
+        return groups;
+    }
+
+    /** pass 内：按组绘制，顶点缓冲走 per 门 per RT 缓存。 */
+    public static void renderLive(Map<RenderType, List<PortalMesh.Quad>> groups, RenderPass pass,
+                                  float skyFactor, Map<RenderType, GpuBuffer> buffers,
+                                  Map<RenderType, Integer> caps) {
+        for (Map.Entry<RenderType, List<PortalMesh.Quad>> g : groups.entrySet()) {
+            drawGroup(pass, g.getKey(), g.getValue(), skyFactor, buffers, caps);
         }
     }
 
     private static void drawGroup(RenderPass pass, RenderType rt, List<PortalMesh.Quad> quads,
-                                  boolean prepareOnly, float skyFactor) {
+                                  float skyFactor, Map<RenderType, GpuBuffer> buffers,
+                                  Map<RenderType, Integer> caps) {
         var compiled = RenderSystem.getCompiledPipeline(rt.pipeline());
         if (compiled == null || quads.isEmpty()) return;
-        if (prepareOnly) {
-            // 无 pass 打开：本 RT 引用的全部纹理在此合法完成首次上传。
-            // 必须早于一切 pass.xxx 调用——prepare 只需 RT（纹理集），不需几何。
-            rt.prepare();
-            return;
-        }
         PreparedRenderType preparedRT = rt.prepare();
         pass.setPipeline(compiled);
         for (PreparedRenderType.Texture t : preparedRT.textures()) {
             pass.setUniform(t.name(), t.textureView(), t.sampler());
         }
-        GpuBuffer buffer = PortalViewManager.buildTypeBuffer(rt, quads, skyFactor);
+        GpuBuffer buffer = uploadTypeBuffer(rt, quads, skyFactor, buffers, caps);
         if (buffer == null) return;
+        pass.setVertexBuffer(0, buffer.slice());
+        var autoIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+        pass.setIndexBuffer(autoIndices.getBuffer(quads.size() * 4), autoIndices.type());
+        pass.drawIndexed(quads.size() * 6, 1, 0, 0, 0);
+        // 不 close：缓冲留在缓存里下帧复用（内容每帧重传）
+    }
+
+    /**
+     * 构建并上传本帧顶点；容量够就复用旧缓冲，不够按 2× 扩容重建。
+     * 旧版每组每帧 createBuffer + close——每门每帧十几次驱动级分配/释放。
+     * 注：若 RenderPearl 的 map 不做帧间隐式同步（写后读），把这里改成双缓冲轮换。
+     */
+    private static GpuBuffer uploadTypeBuffer(RenderType rt, List<PortalMesh.Quad> quads, float skyFactor,
+                                              Map<RenderType, GpuBuffer> buffers, Map<RenderType, Integer> caps) {
+        ByteBufferBuilder byteBuffer = new ByteBufferBuilder(quads.size() * 4 * 64);
         try {
-            pass.setVertexBuffer(0, buffer.slice());
-            var autoIndices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-            pass.setIndexBuffer(autoIndices.getBuffer(quads.size() * 4), autoIndices.type());
-            pass.drawIndexed(quads.size() * 6, 1, 0, 0, 0);
+            BufferBuilder builder = new BufferBuilder(byteBuffer, PrimitiveTopology.QUADS, rt.format());
+            for (PortalMesh.Quad q : quads) {
+                PortalViewManager.addTypeVertex(builder, q.a(), skyFactor);
+                PortalViewManager.addTypeVertex(builder, q.b(), skyFactor);
+                PortalViewManager.addTypeVertex(builder, q.c(), skyFactor);
+                PortalViewManager.addTypeVertex(builder, q.d(), skyFactor);
+            }
+            MeshData data = builder.build();
+            if (data == null) return null;
+            try {
+                int bytes = data.vertexBuffer().remaining();
+                GpuBuffer buffer = buffers.get(rt);
+                Integer cap = caps.get(rt);
+                if (buffer == null || cap == null || cap < bytes) {
+                    if (buffer != null) buffer.close();
+                    int newCap = Math.max(bytes, cap != null ? cap * 2 : bytes);
+                    buffer = RenderSystem.getDevice().createBuffer(() -> "portal_live_vbo", 32 | 8 | 2, newCap);
+                    buffers.put(rt, buffer);
+                    caps.put(rt, newCap);
+                }
+                try (var view = buffer.map(false, true)) {
+                    var src = data.vertexBuffer();
+                    src.position(0);
+                    view.data().put(src);
+                }
+                return buffer;
+            } finally {
+                data.close();
+            }
         } finally {
-            buffer.close();
+            byteBuffer.close();
         }
     }
 }
