@@ -9,6 +9,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.RemotePlayer;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -561,26 +562,36 @@ public final class StpClientState {
             }
         }
         int budget = StpConfig.CLIENT_APPLY_PER_TICK;
-        while (budget > 0 && !PENDING.isEmpty()) {
-            PendingChunk chunk = PENDING.poll();
-            if (chunk == null) break;
-            Prepared target = POOL.get(chunk.dim());
-            if (target == null) continue;
-            try {
-                target.level.getChunkSource().replaceWithPacketData(chunk.x(), chunk.z(), chunk.data());
-                applyLight(target.level, chunk.light(), chunk.x(), chunk.z());
-                enableChunkLight(target.level, chunk.x(), chunk.z());
-            } catch (Throwable t) {
-                StpConfig.warn("applying chunk {}/{} failed: {}", chunk.x(), chunk.z(), t.toString());
+        // ===== 修改点 1：锚点优先排序 =====
+        if (budget > 0 && !PENDING.isEmpty()) {
+            List<PendingChunk> batch = new ArrayList<>();
+            PendingChunk pc;
+            while ((pc = PENDING.poll()) != null) batch.add(pc);
+            if (!PRIORITY_ANCHORS.isEmpty()) {
+                // List.sort 是稳定排序：距离相同的保持 FIFO 相对序
+                batch.sort(Comparator.comparingDouble(StpClientState::priorityDistance));
             }
-            target.chunkRevision++;
-            budget--;
+            int applied = 0;
+            int i = 0;
+            for (; i < batch.size() && applied < budget; i++) {
+                PendingChunk chunk = batch.get(i);
+                Prepared target = POOL.get(chunk.dim());
+                if (target == null) continue;
+                try {
+                    target.level.getChunkSource().replaceWithPacketData(chunk.x(), chunk.z(), chunk.data());
+                    applyLight(target.level, chunk.light(), chunk.x(), chunk.z());
+                    enableChunkLight(target.level, chunk.x(), chunk.z());
+                } catch (Throwable t) {
+                    StpConfig.warn("applying chunk {}/{} failed: {}", chunk.x(), chunk.z(), t.toString());
+                }
+                target.chunkRevision++;
+                applied++;
+            }
+            // 剩余按（排好序的）顺序放回队列
+            for (; i < batch.size(); i++) PENDING.offer(batch.get(i));
         }
 
-        // ===== 实体快照：per 维度门控 =====
-        // 旧版用全局 PENDING.isEmpty() 做门控 —— 池化后另一个维度在灌区块时，
-        // 本维度的快照会被无限期扣住。语义不变：某维度自己的区块队列排空 →
-        // 才注入该维度的快照（实体管理器要求所在区块达到加载态才把实体转 visible）。
+        // ===== 实体快照：per 维度门控 =====（以下原样未动）
         Map<ResourceKey<Level>, Integer> outstanding = new HashMap<>();
         if (!PENDING.isEmpty()) {
             for (PendingChunk pc : PENDING) outstanding.merge(pc.dim(), 1, Integer::sum);
@@ -589,20 +600,17 @@ public final class StpClientState {
             List<PendingEntities> drained = new ArrayList<>();
             PendingEntities pe;
             while ((pe = PENDING_ENTITIES.poll()) != null) drained.add(pe);
-            // 每维度只应用最新一份（全量清空重注语义，排队期间中间份跳过）
             Map<ResourceKey<Level>, PendingEntities> latest = new LinkedHashMap<>();
             for (PendingEntities p : drained) latest.put(p.dim(), p);
             for (Map.Entry<ResourceKey<Level>, PendingEntities> en : latest.entrySet()) {
                 if (outstanding.containsKey(en.getKey())) {
-                    PENDING_ENTITIES.offer(en.getValue());   // 该维度区块还在灌，下一 tick 再试
+                    PENDING_ENTITIES.offer(en.getValue());
                     continue;
                 }
                 Prepared target = POOL.get(en.getKey());
                 if (target != null) applyEntitySnapshot(target, en.getValue().root());
             }
         }
-
-        // 增量：逐份应用（连续真值流，跳份会让 lerp 目标跳变）
         PendingDelta delta;
         while ((delta = PENDING_DELTAS.poll()) != null) {
             Prepared target = POOL.get(delta.dim());
@@ -613,8 +621,6 @@ public final class StpClientState {
                 StpConfig.warn("applying entity delta failed: {}", t.toString());
             }
         }
-
-        // 光照泵：per 条目（各自脏位、各自排空信号）
         for (Prepared p : POOL.values()) {
             lightPump(p);
         }
@@ -708,6 +714,31 @@ public final class StpClientState {
         POOL.remove(requestedDimension, p);
         StpConfig.debug("handing over prepared ClientLevel for {}", p.dimension.identifier());
         return p.level;
+    }
+
+    // ===== 区块应用优先级（门户锚点，渲染端每帧登记） =====
+    private static final Map<ResourceKey<Level>, Set<BlockPos>> PRIORITY_ANCHORS = new ConcurrentHashMap<>();
+
+    /** PortalViewManager 每帧调用：登记各对侧维度的门锚点，整表替换（没人看的维度自动清掉）。 */
+    public static void setPriorityAnchors(Map<Identifier, List<BlockPos>> anchorsByDim) {
+        PRIORITY_ANCHORS.clear();
+        for (Map.Entry<Identifier, List<BlockPos>> e : anchorsByDim.entrySet()) {
+            PRIORITY_ANCHORS.put(keyOf(e.getKey()), Set.copyOf(e.getValue()));
+        }
+    }
+
+    /** 排序键：到该维度最近锚点的 chunk 距离平方；未登记维度排最后（组内保持 FIFO 相对序）。 */
+    private static double priorityDistance(PendingChunk c) {
+        Set<BlockPos> anchors = PRIORITY_ANCHORS.get(c.dim());
+        if (anchors == null || anchors.isEmpty()) return Double.MAX_VALUE;
+        double best = Double.MAX_VALUE;
+        for (BlockPos a : anchors) {
+            double dx = (a.getX() >> 4) - c.x();
+            double dz = (a.getZ() >> 4) - c.z();
+            double d = dx * dx + dz * dz;
+            if (d < best) best = d;
+        }
+        return best;
     }
 
     // ============================================================

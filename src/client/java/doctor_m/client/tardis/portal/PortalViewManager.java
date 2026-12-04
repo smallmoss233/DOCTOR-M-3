@@ -235,7 +235,6 @@ public final class PortalViewManager {
             disposeAll();
         }
         var camera = mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState;
-
         for (CacheEntry e : cache.values()) {
             e.activeThisFrame = false;
         }
@@ -245,12 +244,12 @@ public final class PortalViewManager {
                 return dispose(entry.getValue());
             }
             BlockEntity be = mc.level.getBlockEntity(key.pos());
-            boolean gone = !(be instanceof TardisDoorBlockEntity door)
-                    || door.isRemoved() || !door.isOpen();
+            boolean gone = !(be instanceof TardisDoorBlockEntity door) || door.isRemoved() || !door.isOpen();
             return gone && dispose(entry.getValue());
         });
-
         List<CacheEntry> candidates = new ArrayList<>(activeDoors.size());
+        // ===== 修改点 2：锚点优先级登记表（对侧维度 → 锚点列表） =====
+        Map<Identifier, List<BlockPos>> priorityByDim = new HashMap<>();
         for (TardisDoorBlockEntity door : activeDoors) {
             if (door.isRemoved() || !door.isOpen()) continue;
             BlockPos counterpart = door.getCounterpartPos();
@@ -258,16 +257,17 @@ public final class PortalViewManager {
             // 对侧维度未同步（旧存档 / 协议未到）→ 本轮不渲染该门。
             // 绝不回退到别的门的预载数据 —— 两门同画面 bug 的正主。
             if (counterpart == null || counterpartDim == null) continue;
+            // 登记必须放在 portalLevelFor 判空【之前】：池里还没有这个维度的
+            // 时候（穿门后转头，对侧数据刚开始流），恰恰是最需要优先级的时候。
+            priorityByDim.computeIfAbsent(counterpartDim, k -> new ArrayList<>()).add(counterpart);
             ClientLevel prepared = StpClientState.portalLevelFor(counterpartDim);
             if (prepared == null) continue;
             StpClientState.keepAliveFor(counterpartDim);
-
             if (!(door.getBlockState().getBlock() instanceof AbstractTardisDoorBlock)) continue;
             Direction facing = door.getBlockState().getValue(AbstractTardisDoorBlock.FACING);
             Identifier appearanceId = door.getAppearance();
             Level doorLevel = door.getLevel();
             if (doorLevel == null) continue;
-
             DoorKey key = new DoorKey(doorLevel.dimension(), door.getBlockPos());
             CacheEntry entry = cache.get(key);
             if (entry == null) {
@@ -279,18 +279,17 @@ public final class PortalViewManager {
             int revision = StpClientState.chunkRevisionFor(counterpartDim);
             // per 门天光：每扇门的对侧维度昼夜独立推进
             float skyFactor = computeSkyFactor(prepared, StpClientState.dayTimeFor(counterpartDim));
-
-            boolean inputChanged = entry.sourceLevel != prepared
-                    || !counterpart.equals(entry.anchor)
-                    || entry.facing != facing
-                    || !Objects.equals(entry.appearanceId, appearanceId)
-                    || !counterpartDim.equals(entry.counterpartDim);
+            boolean inputChanged = entry.sourceLevel != prepared || !counterpart.equals(entry.anchor) || entry.facing != facing || !Objects.equals(entry.appearanceId, appearanceId) || !counterpartDim.equals(entry.counterpartDim);
             // skyFactor 变化不受 200ms 节流：dayTime 只在 prepare 重发/本地步进时更新。
             // 阈值 0.005 在黄昏时段约每 40-80 tick 触发一次重烘（雾色缓变，可接受）。
-            boolean contentChanged = (revision != entry.chunkRevision
-                    && nowMs - entry.lastMeshRebuildMs >= MESH_REBUILD_INTERVAL_MS)
-                    || Math.abs(skyFactor - entry.lastSkyFactor) > 0.005f;
-
+            // ===== 修改点 3：空 mesh 免 200ms 节流 =====
+            // 首次空 build 会消耗 lastMeshRebuildMs；锚点区块落地后若还要等
+            // 200ms 窗，门白等。空 level 上 build 很便宜（section 全空气直接跳
+            // 过），每帧重试无负担；mesh 非空后恢复正常节流。
+            boolean throttleOk = entry.mesh == null
+                    || entry.mesh.isEmpty()
+                    || nowMs - entry.lastMeshRebuildMs >= MESH_REBUILD_INTERVAL_MS;
+            boolean contentChanged = (revision != entry.chunkRevision && throttleOk) || Math.abs(skyFactor - entry.lastSkyFactor) > 0.005f;
             if (entry.mesh == null || inputChanged || contentChanged) {
                 entry.sourceLevel = prepared;
                 entry.anchor = counterpart;
@@ -311,8 +310,7 @@ public final class PortalViewManager {
                 entry.mesh = PortalMesher.build(prepared, counterpart);
                 // 本地门洞用本侧 asset，远端门洞用对侧 asset（门洞几何按外观缩放）
                 TardisAppearance app = TardisAppearanceRegistry.get(appearanceId);
-                entry.hole = PortalDoorHole.extract(door.getBlockPos(), facing,
-                        bedrockOf(app, door.isExterior()));
+                entry.hole = PortalDoorHole.extract(door.getBlockPos(), facing, bedrockOf(app, door.isExterior()));
                 entry.remoteFacing = door.getCounterpartFacing();
                 entry.remoteHole = PortalDoorHole.extract(
                         counterpart, entry.remoteFacing, bedrockOf(app, !door.isExterior()));
@@ -323,8 +321,9 @@ public final class PortalViewManager {
             entry.skyFactor = skyFactor; // 帧级值：清屏色与活体层用本帧因子
             candidates.add(entry);
         }
+        // ===== 修改点 2（续）：整表替换，没开门指向的维度自动失去优先级 =====
+        StpClientState.setPriorityAnchors(priorityByDim);
         activeDoors.clear();
-
         if (candidates.size() > MAX_ACTIVE_PER_FRAME) {
             Vec3 camPos = camera.pos;
             candidates.sort(Comparator.comparingDouble(e -> {
@@ -343,8 +342,7 @@ public final class PortalViewManager {
             // fbo[2]/[3] 为量化前的原始需求尺寸，比值即真实缩放率
             float ratioW = fbo[2] > 0 ? (float) fbo[0] / fbo[2] : 1f;
             float ratioH = fbo[3] > 0 ? (float) fbo[1] / fbo[3] : 1f;
-            entry.quadSamplerNearest = ratioW >= 0.8f && ratioW <= 1.35f
-                    && ratioH >= 0.8f && ratioH <= 1.35f;
+            entry.quadSamplerNearest = ratioW >= 0.8f && ratioW <= 1.35f && ratioH >= 0.8f && ratioH <= 1.35f;
             if (doRenderToTarget(entry, camera)) {
                 entry.activeThisFrame = true;
             }
