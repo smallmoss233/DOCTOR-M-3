@@ -3,6 +3,7 @@ package doctor_m.stp;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -10,6 +11,7 @@ import net.minecraft.server.level.TicketType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.portal.PortalForcer;
 import net.minecraft.world.phys.AABB;
 
@@ -17,42 +19,46 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 影世界实体增量流（服务端）：每 2 tick diff 门区域实体，只发"动了/消失"的部分。
+ * 影世界实体增量流（多流版）：对每个"玩家 × 对侧维度"独立 diff 扫描。
  *
- * <p>与 {@link StpManager#requestEntitySnapshot} 的分工：快照负责<b>创建</b>
- * （NBT 重建，10s 低频），本流负责<b>驱动</b>（位置/姿态真值，10Hz 高频）。
- * 客户端对增量走原版 lerp 链路（见 StpClientState.applyEntityDelta），
- * 位移累进 walkAnimation/limbSwing——走路、游泳摆尾动画自动出来。
+ * <p>LAST 状态按 (玩家, 维度) 分桶——同一玩家看两扇门时，两条流互不干扰。
+ * 双框灰区滞回（增量 24 / 存在 32）语义不变，per 流生效。
  *
- * <p><b>双框扫描</b>：增量框 24 格（=快照半径）、存在框 32 格。两框之间是
- * 静默灰区——实体在这里"保留但不发"，防止游荡的怪在边界上反复进出造成
- * gone→重建→gone 的闪断；超出存在框才判 gone（客户端渲染端按 16 格 AABB
- * 自行剔除，灰区里多保留的不会画出来）。
+ * <p>区块暖机票据（P3）：26.3 的 TicketType 注册入口收窄（旧 create 重载不存在，
+ * 自建短超时类型不可行），复用原版 PORTAL 类型 + 本类自行对账：
+ * <ul>
+ * <li>扫描进行时每次重加即续期（新票务系统里重加会重置过期计时）；</li>
+ * <li>玩家离开某条流的扫描范围 / 下线 / 注销 → {@link #reconcileTickets}
+ * 在下一个泵周期内显式 removeTicketWithRadius，主动释放；
+ * <li>对账兜底：即使移除因任何原因失效，PORTAL 自身也有时长上限，不会永久悬空。
+ * </ul>
+ * 注意与原版传送门共用类型：若原版恰在同区块放了 PORTAL 票据，我们的移除会
+ * 提前收掉它——原版下次使用传送门时会自补，影响可忽略。
  *
- * <p><b>观察者无需特判</b>：增量框在玩家不在的维度（单槽对偶），观察者自己
- * 不可能出现在扫描结果里；同一维度站在门边的其他玩家会正常进入流——这正是
- * "透过门看到朋友"的数据来源。
- *
- * <p>开销：每玩家每 2 tick 一次 5×5 区块表查询（已加载时近零）+ 一段实体
- * section 索引查询。带宽：单个移动实体 ~30B/包 × 5 包/s，十个怪也就 1.5KB/s。
- *
- * <p>注册：由 StpManager 的 static 块调用（与 StpShadowSync 同时机）。
+ * <p>冷加载门控（P4）：泵未排空 = 该维度还在预热，跳过扫描——避免对侧维度
+ * 闲置卸载后首拍 36 个区块同步加载的尖峰；泵本来就是滴灌预热同一片区域。
  */
 public final class StpDeltaStream {
     private StpDeltaStream() {}
 
-    private static final int PUMP_INTERVAL_TICKS = 2;      // 10Hz
-    private static final double DELTA_RADIUS = 24.0;       // 增量扫描半径 = 快照半径
-    private static final double PRESENCE_RADIUS = 32.0;    // 超出它才判 gone
-    private static final float POS_EPSILON = 0.015625f;    // 1/64 格
-    private static final float ROT_EPSILON = 0.5f;         // 度
+    private static final int PUMP_INTERVAL_TICKS = 2;
+    private static final double DELTA_RADIUS = 24.0;
+    private static final double PRESENCE_RADIUS = 32.0;
+    private static final float POS_EPSILON = 0.015625f;
+    private static final float ROT_EPSILON = 0.5f;
 
-    /**
-     * 玩家 → (实体 uuid → 上次发送的 [x,y,z,bodyYaw,headYaw,pitch])。
-     * 仅服务器线程访问（END_SERVER_TICK），value 用普通 HashMap 即可；
-     * 外层 ConcurrentHashMap 只是沿用项目习惯，无并发语义要求。
-     */
-    private static final Map<UUID, Map<UUID, float[]>> LAST = new ConcurrentHashMap<>();
+    /** 暖机票据：复用原版 PORTAL（见类头 P3 说明——26.3 无法自建类型）。 */
+    private static final TicketType WARMUP = TicketType.PORTAL;
+
+    /** 玩家 → (维度 → (实体 uuid → 上次发送快照 + 连续缺席计数))。仅服务器线程访问。 */
+    private static final Map<UUID, Map<ResourceKey<Level>, Map<UUID, Tracked>>> LAST = new ConcurrentHashMap<>();
+
+    /** 玩家 → (维度 → 已放置暖机票据的区块坐标集合)：对账用。仅服务器线程访问。 */
+    private static final Map<UUID, Map<ResourceKey<Level>, Set<ChunkPos>>> TICKETS = new HashMap<>();
+
+    /** 本泵周期实际扫描过的 (玩家 → 维度集合)：对账依据，每周期清空。仅服务器线程访问。 */
+    private static final Map<UUID, Set<ResourceKey<Level>>> SCANNED = new HashMap<>();
+
     private static int clock;
     private static boolean registered;
 
@@ -71,83 +77,168 @@ public final class StpDeltaStream {
     }
 
     private static void pump(MinecraftServer server) {
-
         LAST.keySet().removeIf(id -> !StpShadowSync.isTracked(id));
         Set<UUID> tracked = StpShadowSync.trackedPlayers();
-        if (tracked.isEmpty()) return;
+        SCANNED.clear();
+        if (tracked.isEmpty()) { releaseAllTickets(server); return; }
+
         for (UUID playerId : tracked) {
             ServerPlayer player = server.getPlayerList().getPlayer(playerId);
             if (player == null) continue;
-            StpShadowSync.Opposite opp = StpShadowSync.oppositeOf(player);
-            if (opp == null || opp.center() == null) continue;
-            ServerLevel level = server.getLevel(opp.dimension());
-            if (level == null) continue;
-            try {
-                scanAndSend(player, level, opp.center());
-            } catch (Throwable t) {
-                StpConfig.warn("delta scan failed for {}: {}",
-                        player.getName().getString(), t.toString());
+
+            // 按 (维度) 聚合该玩家的所有门：同一维度多门必须合成一条流。
+            Map<ResourceKey<Level>, List<StpShadowSync.Opposite>> byDim = new LinkedHashMap<>();
+            for (StpShadowSync.Opposite opp : StpShadowSync.oppositesOf(player)) {
+                byDim.computeIfAbsent(opp.dimension(), k -> new ArrayList<>()).add(opp);
+            }
+
+            for (Map.Entry<ResourceKey<Level>, List<StpShadowSync.Opposite>> en : byDim.entrySet()) {
+                ServerLevel level = server.getLevel(en.getKey());
+                if (level == null) continue;
+                try {
+                    scanAndSend(player, level, en.getValue());
+                } catch (Throwable t) {
+                    StpConfig.warn("delta scan failed for {}: {}",
+                            player.getName().getString(), t.toString());
+                }
             }
         }
+        reconcileTickets(server);
     }
 
-    private static void scanAndSend(ServerPlayer player, ServerLevel level, BlockPos center) {
+    /** gone 判定需要的连续缺席拍数（滞回），与 24/32 双框灰区同一套哲学。 */
+    private static final int GONE_GRACE_SCANS = 3;
 
-        ChunkPos ticketPos = new ChunkPos(center.getX() >> 4, center.getZ() >> 4);
+    /** 跟踪状态：快照 + 连续缺席计数。 */
+    private record Tracked(float[] snap, int misses) {}
 
-        level.getChunkSource().addTicketWithRadius(
-                TicketType.PORTAL, ticketPos, PortalForcer.TICKET_RADIUS);
+    private static void scanAndSend(ServerPlayer player, ServerLevel level,
+                                    List<StpShadowSync.Opposite> opps) {
+        UUID playerId = player.getUUID();
+        ResourceKey<Level> dim = level.dimension();
 
-        int r = (int) PRESENCE_RADIUS;
-        int minCX = (center.getX() - r) >> 4;
-        int maxCX = (center.getX() + r) >> 4;
-        int minCZ = (center.getZ() - r) >> 4;
-        int maxCZ = (center.getZ() + r) >> 4;
-        for (int cx = minCX; cx <= maxCX; cx++) {
-            for (int cz = minCZ; cz <= maxCZ; cz++) {
-                level.getChunk(cx, cz);
-            }
-        }
-        double bx = center.getX() + 0.5;
-        double bz = center.getZ() + 0.5;
-        AABB deltaBox = new AABB(bx - DELTA_RADIUS, level.getMinY(), bz - DELTA_RADIUS,
-                bx + DELTA_RADIUS, level.getMaxY(), bz + DELTA_RADIUS);
-        AABB presenceBox = new AABB(bx - PRESENCE_RADIUS, level.getMinY(), bz - PRESENCE_RADIUS,
-                bx + PRESENCE_RADIUS, level.getMaxY(), bz + PRESENCE_RADIUS);
+        // 先标记本流"仍活跃"，再进 P4 门控：预热窗口（可能持续数秒）内
+        SCANNED.computeIfAbsent(playerId, k -> new HashSet<>()).add(dim);
 
-        Map<UUID, float[]> last = LAST.computeIfAbsent(player.getUUID(), k -> new HashMap<>());
-        List<StpPackets.StpEntityDeltaS2C.Entry> entries = new ArrayList<>();
+        // P4 冷加载门控：整条流一起跳过（不能只跳部分门，否则 present 残缺会误判 gone）
+        if (StpChunkPump.pending(playerId, dim) > 0) return;
+
+        Map<UUID, Tracked> last = LAST
+                .computeIfAbsent(playerId, k -> new HashMap<>())
+                .computeIfAbsent(dim, k -> new HashMap<>());
         Set<UUID> present = new HashSet<>();
-        for (Entity e : level.getEntities((Entity) null, presenceBox)) {
-            if (e.isSpectator() || !e.isAlive() || e.isPassenger()) continue;
-            present.add(e.getUUID());
-            // 静默灰区：保留（不判 gone）但不发增量
-            if (!e.getBoundingBox().intersects(deltaBox)) continue;
-            float[] snap = snapshotOf(e);
-            float[] prev = last.get(e.getUUID());
-            if (prev == null || moved(prev, snap)) {
-                last.put(e.getUUID(), snap);
-                entries.add(toEntry(e, snap));
+        List<StpPackets.StpEntityDeltaS2C.Entry> entries = new ArrayList<>();
+        Set<ChunkPos> tickets = TICKETS
+                .computeIfAbsent(playerId, k -> new HashMap<>())
+                .computeIfAbsent(dim, k -> new HashSet<>());
+
+        for (StpShadowSync.Opposite opp : opps) {
+            BlockPos center = opp.anchor();
+            ChunkPos ticketPos = new ChunkPos(center.getX() >> 4, center.getZ() >> 4);
+            level.getChunkSource().addTicketWithRadius(WARMUP, ticketPos, PortalForcer.TICKET_RADIUS);
+            tickets.add(ticketPos);
+            int r = (int) PRESENCE_RADIUS;
+            for (int cx = (center.getX() - r) >> 4; cx <= (center.getX() + r) >> 4; cx++) {
+                for (int cz = (center.getZ() - r) >> 4; cz <= (center.getZ() + r) >> 4; cz++) {
+                    level.getChunk(cx, cz);
+                }
+            }
+            double bx = center.getX() + 0.5, bz = center.getZ() + 0.5;
+            AABB deltaBox = new AABB(bx - DELTA_RADIUS, level.getMinY(), bz - DELTA_RADIUS,
+                    bx + DELTA_RADIUS, level.getMaxY(), bz + DELTA_RADIUS);
+            AABB presenceBox = new AABB(bx - PRESENCE_RADIUS, level.getMinY(), bz - PRESENCE_RADIUS,
+                    bx + PRESENCE_RADIUS, level.getMaxY(), bz + PRESENCE_RADIUS);
+            for (Entity e : level.getEntities((Entity) null, presenceBox)) {
+                if (e.isSpectator() || !e.isAlive() || e.isPassenger()) continue;
+                present.add(e.getUUID());
+                if (!e.getBoundingBox().intersects(deltaBox)) continue;
+                float[] snap = snapshotOf(e);
+                Tracked prev = last.get(e.getUUID());
+                if (prev == null || moved(prev.snap(), snap)) {
+                    last.put(e.getUUID(), new Tracked(snap, 0));
+                    entries.add(toEntry(e, snap));
+                } else if (prev.misses() != 0) {
+                    last.put(e.getUUID(), new Tracked(prev.snap(), 0));
+                }
             }
         }
+
+        // gone 带滞回：present 是每拍重建的瞬时集合，单帧缺席就判 gone 等于把
+        // 客户端实体删掉——这就是"出现一会就消失"。
         List<UUID> gone = new ArrayList<>();
-        for (Iterator<UUID> it = last.keySet().iterator(); it.hasNext(); ) {
-            UUID id = it.next();
-            if (!present.contains(id)) {
-                gone.add(id);
+        for (Iterator<Map.Entry<UUID, Tracked>> it = last.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<UUID, Tracked> en = it.next();
+            if (present.contains(en.getKey())) continue;
+            int n = en.getValue().misses() + 1;
+            if (n >= GONE_GRACE_SCANS) {
+                gone.add(en.getKey());
                 it.remove();
+            } else {
+                en.setValue(new Tracked(en.getValue().snap(), n));
             }
         }
-        // 验证计数器：必须在空判 return 之前——"present 掉 0"恰恰发生在
-        // entries/gone 双空的时刻，放 return 之后永远看不到。确诊后可删。
+
         StpConfig.debug("delta scan {}: present={} entries={} gone={}",
-                level.dimension().identifier(), present.size(), entries.size(), gone.size());
-        if (entries.isEmpty() && gone.isEmpty()) return;
-        ServerPlayNetworking.send(player, new StpPackets.StpEntityDeltaS2C(
-                level.dimension().identifier(), entries, gone));
+                dim.identifier(), present.size(), entries.size(), gone.size());
+
+        if (!entries.isEmpty() || !gone.isEmpty()) {
+            ServerPlayNetworking.send(player,
+                    new StpPackets.StpEntityDeltaS2C(dim.identifier(), entries, gone));
+        }
     }
 
-    /** getYHeadRot 在 LivingEntity 上（非生物无头转，回退身体朝向）。 */
+    /**
+     * 票据对账：本周期没扫到的 (玩家, 维度) → 释放其暖机票据。
+     * 逐条目粒度——多门并存时只释放真正离开的那条流，别的门不受影响；
+     * 玩家整条流消失（走进对侧维度 / 下线）→ 该玩家全部释放。
+     */
+    private static void reconcileTickets(MinecraftServer server) {
+        for (Iterator<Map.Entry<UUID, Map<ResourceKey<Level>, Set<ChunkPos>>>> pit = TICKETS.entrySet().iterator(); pit.hasNext(); ) {
+            Map.Entry<UUID, Map<ResourceKey<Level>, Set<ChunkPos>>> e = pit.next();
+            Set<ResourceKey<Level>> scanned = SCANNED.get(e.getKey());
+            Map<ResourceKey<Level>, Set<ChunkPos>> dims = e.getValue();
+            if (scanned == null || scanned.isEmpty()) {
+                for (Map.Entry<ResourceKey<Level>, Set<ChunkPos>> d : dims.entrySet()) {
+                    releaseTickets(server, d.getKey(), d.getValue());
+                }
+                pit.remove();
+                continue;
+            }
+            for (Iterator<Map.Entry<ResourceKey<Level>, Set<ChunkPos>>> dit = dims.entrySet().iterator(); dit.hasNext(); ) {
+                Map.Entry<ResourceKey<Level>, Set<ChunkPos>> d = dit.next();
+                if (scanned.contains(d.getKey())) continue;
+                releaseTickets(server, d.getKey(), d.getValue());
+                dit.remove();
+            }
+            if (dims.isEmpty()) pit.remove();
+        }
+    }
+
+    private static void releaseAllTickets(MinecraftServer server) {
+        for (Map.Entry<UUID, Map<ResourceKey<Level>, Set<ChunkPos>>> e : TICKETS.entrySet()) {
+            for (Map.Entry<ResourceKey<Level>, Set<ChunkPos>> d : e.getValue().entrySet()) {
+                releaseTickets(server, d.getKey(), d.getValue());
+            }
+        }
+        TICKETS.clear();
+    }
+
+    private static void releaseTickets(MinecraftServer server, ResourceKey<Level> dim, Set<ChunkPos> positions) {
+        for (ChunkPos pos : positions) {
+            releaseTicket(server, dim, pos);
+        }
+    }
+
+    private static void releaseTicket(MinecraftServer server, ResourceKey<Level> dim, ChunkPos pos) {
+        ServerLevel level = server.getLevel(dim);
+        if (level == null) return;
+        try {
+            level.getChunkSource().removeTicketWithRadius(WARMUP, pos, PortalForcer.TICKET_RADIUS);
+        } catch (Throwable t) {
+            StpConfig.warn("releasing warmup ticket failed: {}", t.toString());
+        }
+    }
+
     private static float[] snapshotOf(Entity e) {
         float head = e instanceof LivingEntity le ? le.getYHeadRot() : e.getYRot();
         return new float[]{

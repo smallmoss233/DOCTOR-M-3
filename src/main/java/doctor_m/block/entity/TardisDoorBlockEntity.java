@@ -24,9 +24,13 @@ public class TardisDoorBlockEntity extends BlockEntity {
     private boolean open = false;
     private boolean exterior = false;
 
-    // 对端门的锚点（BOTI 门户渲染用）：另一侧门方块的位置与朝向
+    // 对端门的锚点（BOTI 门户渲染用）：另一侧门方块的位置、朝向与维度。
+    // counterpartDim 是门户渲染的数据源查询键（StpClientState.portalLevelFor）——
+    // 外门存内饰维度、内门存外壳维度；null = 未同步（旧存档/协议未到）→
+    // 门户本轮不渲染该门，绝不回退到别的门的数据（多门池化的正确性前提）。
     private BlockPos counterpartPos = null;
     private Direction counterpartFacing = Direction.NORTH;
+    private Identifier counterpartDim = null;
 
     // 淡入淡出状态（脉冲轨道制）：
     // 曲线与时长来自 TardisFadeTracks（DEMAT 185t / MAT 389t），不再是单一
@@ -89,13 +93,18 @@ public class TardisDoorBlockEntity extends BlockEntity {
         syncToClient();
     }
 
-    /** 对端门锚点：一次设置两端数据，只触发一次客户端同步。 */
-    public void setCounterpart(BlockPos pos, Direction facing) {
+    /**
+     * 对端门锚点：一次设置位置 / 朝向 / 维度三项，只触发一次客户端同步。
+     * 维度即门户渲染的数据源键，见 {@link #getCounterpartDim()}。
+     */
+    public void setCounterpart(BlockPos pos, Direction facing, Identifier dimension) {
         boolean same = (pos == null ? counterpartPos == null : pos.equals(counterpartPos))
-                && facing == counterpartFacing;
+                && facing == counterpartFacing
+                && (dimension == null ? counterpartDim == null : dimension.equals(counterpartDim));
         if (same) return;
         this.counterpartPos = pos == null ? null : pos.immutable();
         this.counterpartFacing = facing == null ? Direction.NORTH : facing;
+        this.counterpartDim = dimension;
         setChanged();
         syncToClient();
     }
@@ -106,6 +115,14 @@ public class TardisDoorBlockEntity extends BlockEntity {
 
     public Direction getCounterpartFacing() {
         return counterpartFacing;
+    }
+
+    /**
+     * 对侧维度（外门 = 内饰维度，内门 = 外壳维度）。
+     * PortalViewManager 按它从 StpClientState 的预加载池取该门自己的数据。
+     */
+    public Identifier getCounterpartDim() {
+        return counterpartDim;
     }
 
     // ---- 淡入淡出 ----
@@ -124,9 +141,7 @@ public class TardisDoorBlockEntity extends BlockEntity {
         if (fadeDuration <= 0) return 1f;
         if (fadeTicks <= 0) return fadeOut ? 0f : 1f;
         int elapsed = fadeDuration - fadeTicks;
-        return fadeOut
-                ? TardisFadeTracks.dematAlpha(elapsed)
-                : TardisFadeTracks.matAlpha(elapsed);
+        return fadeOut ? TardisFadeTracks.dematAlpha(elapsed) : TardisFadeTracks.matAlpha(elapsed);
     }
 
     /** 淡出：DEMAT 脉冲轨道（27.5t 全实体保持 → 五次递进脉冲 → 185t 归零）。 */
@@ -197,6 +212,9 @@ public class TardisDoorBlockEntity extends BlockEntity {
             output.putInt("counterpart_z", counterpartPos.getZ());
             output.putString("counterpart_facing", counterpartFacing.getName());
         }
+        if (counterpartDim != null) {
+            output.putString("counterpart_dim", counterpartDim.toString());
+        }
         // fade 状态不存盘 —— 临时状态
     }
 
@@ -218,12 +236,14 @@ public class TardisDoorBlockEntity extends BlockEntity {
         int cx = input.getIntOr("counterpart_x", Integer.MIN_VALUE);
         if (cx != Integer.MIN_VALUE) {
             counterpartPos = new BlockPos(
-                    cx,
-                    input.getIntOr("counterpart_y", 0),
-                    input.getIntOr("counterpart_z", 0));
+                    cx, input.getIntOr("counterpart_y", 0), input.getIntOr("counterpart_z", 0));
         } else {
             counterpartPos = null;
         }
+        // 旧存档缺键 → null：门户对该门安全降级（不渲染），不报错
+        String cdim = input.getStringOr("counterpart_dim", "");
+        counterpartDim = cdim.isEmpty() ? null : Identifier.tryParse(cdim);
+
         // ★ 客户端从 update tag 读到 fade 状态；磁盘加载时这些 key 不存在，
         // 用默认值（无过渡 → 完全不透明）。
         fadeTicks = input.getIntOr("fade_ticks", 0);
@@ -245,6 +265,9 @@ public class TardisDoorBlockEntity extends BlockEntity {
             tag.putInt("counterpart_y", counterpartPos.getY());
             tag.putInt("counterpart_z", counterpartPos.getZ());
             tag.putString("counterpart_facing", counterpartFacing.getName());
+        }
+        if (counterpartDim != null) {
+            tag.putString("counterpart_dim", counterpartDim.toString());
         }
         tag.putInt("fade_ticks", fadeTicks);
         tag.putInt("fade_duration", fadeDuration);
