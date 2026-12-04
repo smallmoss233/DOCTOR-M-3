@@ -374,7 +374,6 @@ public final class PortalViewManager {
         int winH = Math.max(1, mc.getWindow().getHeight());
         PortalDoorHole.DoorHole hole = entry.hole;
         if (hole == null) return new int[]{winW, winH, winW, winH};
-
         float fovDeg = mc.options.fov().get().floatValue();
         float aspect = (float) winW / winH;
         Matrix4f proj = new Matrix4f()
@@ -382,18 +381,47 @@ public final class PortalViewManager {
         Vec3 eyeEff = effectiveEyePos(camera);
         Matrix4f view = new Matrix4f(camera.viewRotationMatrix);
         view.translate(-(float) eyeEff.x, -(float) eyeEff.y, -(float) eyeEff.z);
-        Matrix4f vp = proj.mul(view, new Matrix4f());
+        Vec3[] corners = {hole.tl(), hole.tr(), hole.br(), hole.bl()};
 
+        // ===== 修复：近平面裁剪，取代旧的 w≤0 整体回退 =====
+        final double eps = 0.05;
+        double[] vx = new double[8], vy = new double[8], vw = new double[8];
+        double[] cx = new double[4], cy = new double[4], cw = new double[4];
+        Vector3f tmp = new Vector3f();
+        for (int i = 0; i < 4; i++) {
+            Vec3 c = corners[i];
+            view.transformPosition(tmp.set((float) c.x, (float) c.y, (float) c.z));
+            cx[i] = tmp.x;
+            cy[i] = tmp.y;
+            cw[i] = -tmp.z;                      // 透视除数 w = -z_view
+        }
+        int n = 0;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            boolean inA = cw[i] >= eps, inB = cw[j] >= eps;
+            if (inA) {
+                vx[n] = cx[i]; vy[n] = cy[i]; vw[n] = cw[i];
+                n++;
+            }
+            if (inA != inB) {                    // 边与近平面求交
+                double t = (eps - cw[i]) / (cw[j] - cw[i]);
+                vx[n] = cx[i] + (cx[j] - cx[i]) * t;
+                vy[n] = cy[i] + (cy[j] - cy[i]) * t;
+                vw[n] = eps;
+                n++;
+            }
+        }
+        if (n == 0) {
+            // 整个 quad 在眼平面之后：GPU 什么都画不出来，尺寸无关紧要
+            return new int[]{winW, winH, winW, winH};
+        }
         float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE;
         float minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
-        Vec3[] corners = {hole.tl(), hole.tr(), hole.br(), hole.bl()};
         Vector4f p = new Vector4f();
-        for (Vec3 c : corners) {
-            p.set((float) c.x, (float) c.y, (float) c.z, 1f);
-            vp.transform(p);
-            if (p.w <= 0f) {
-                return new int[]{winW, winH, winW, winH};
-            }
+        for (int i = 0; i < n; i++) {
+            p.set((float) vx[i], (float) vy[i], (float) -vw[i], 1f);
+            proj.transform(p);
+            if (p.w <= 0f) continue;             // 裁剪后不会发生，纯防御
             float nx = p.x / p.w, ny = p.y / p.w;
             minX = Math.min(minX, nx);
             maxX = Math.max(maxX, nx);
@@ -401,6 +429,7 @@ public final class PortalViewManager {
             maxY = Math.max(maxY, ny);
         }
 
+        // ===== 以下原样未动 =====
         float uSpan = 1f, vSpan = 1f;
         if (entry.lastQuadUvs != null) {
             float u0 = Float.MAX_VALUE, u1 = -Float.MAX_VALUE;
