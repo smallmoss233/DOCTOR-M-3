@@ -117,26 +117,44 @@ public final class StpDeltaStream {
         UUID playerId = player.getUUID();
         ResourceKey<Level> dim = level.dimension();
 
-        // 先标记本流"仍活跃"，再进 P4 门控：预热窗口（可能持续数秒）内
+        // 先标记本流"仍活跃"（reconcileTickets 依据），与门控无关。
         SCANNED.computeIfAbsent(playerId, k -> new HashSet<>()).add(dim);
 
-        // P4 冷加载门控：整条流一起跳过（不能只跳部分门，否则 present 残缺会误判 gone）
-        if (StpChunkPump.pending(playerId, dim) > 0) return;
+        // ===== Fix A：票据先行（必须在 P4 门控之前） =====
+        // 旧版票据在门控之后才加：冷加载窗口 + 每 6s 重灌窗口都得不到续期，
+        // 全靠 PORTAL 300 tick 超时兜底；多流抢预算排空超 15s 时票据真过期 →
+        // 区块真卸载 → 实体进 gone。票据异步生效，提前放不造成同步加载尖峰
+        // （尖峰风险在下面的 getChunk，继续由门控管）。
+        Set<ChunkPos> tickets = TICKETS
+                .computeIfAbsent(playerId, k -> new HashMap<>())
+                .computeIfAbsent(dim, k -> new HashSet<>());
+        for (StpShadowSync.Opposite opp : opps) {
+            ChunkPos ticketPos = new ChunkPos(opp.anchor().getX() >> 4, opp.anchor().getZ() >> 4);
+            level.getChunkSource().addTicketWithRadius(WARMUP, ticketPos, PortalForcer.TICKET_RADIUS);
+            tickets.add(ticketPos);
+        }
 
         Map<UUID, Tracked> last = LAST
                 .computeIfAbsent(playerId, k -> new HashMap<>())
                 .computeIfAbsent(dim, k -> new HashMap<>());
+
+        // ===== Fix B：P4 门控只保护首次冷加载 =====
+        // last 为空 = 本流还没有基线（刚 track / 实体全走光）：泵未排空说明区块
+        // 还没铺完，跳过扫描避免同步加载尖峰（P4 原意）。
+        // last 非空 = 热流：周期重灌让 pending 每 6s 重新 >0（169/4≈43 tick
+        // 内饰、289/4≈73 tick 主世界），若照样整流跳过，增量流 36%~61% 时间
+        // 停摆——客户端 lerp 走完就地冻结，门控重开第一拍把停摆期间的全部位移
+        // 压进 3 tick 插值 → 活跃生物（鸡）的周期性"瞬移"。
+        // 热流的扫描半径（presence 32 格 = 5×5 chunk）早被上面 7×7 票据保活，
+        // getChunk 全命中，零尖峰。
+        if (last.isEmpty() && StpChunkPump.pending(playerId, dim) > 0) return;
+
         Set<UUID> present = new HashSet<>();
         List<StpPackets.StpEntityDeltaS2C.Entry> entries = new ArrayList<>();
-        Set<ChunkPos> tickets = TICKETS
-                .computeIfAbsent(playerId, k -> new HashMap<>())
-                .computeIfAbsent(dim, k -> new HashSet<>());
 
         for (StpShadowSync.Opposite opp : opps) {
             BlockPos center = opp.anchor();
-            ChunkPos ticketPos = new ChunkPos(center.getX() >> 4, center.getZ() >> 4);
-            level.getChunkSource().addTicketWithRadius(WARMUP, ticketPos, PortalForcer.TICKET_RADIUS);
-            tickets.add(ticketPos);
+            // （ticket 两行已挪到门控之前，此处不再重复加票）
             int r = (int) PRESENCE_RADIUS;
             for (int cx = (center.getX() - r) >> 4; cx <= (center.getX() + r) >> 4; cx++) {
                 for (int cz = (center.getZ() - r) >> 4; cz <= (center.getZ() + r) >> 4; cz++) {

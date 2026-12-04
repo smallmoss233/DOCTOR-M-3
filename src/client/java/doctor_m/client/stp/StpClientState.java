@@ -348,7 +348,7 @@ public final class StpClientState {
             var input = TagValueInput.create(reporter, p.level.registryAccess(), root);
             var list = input.childrenListOrEmpty("Entities");
             var players = input.childrenListOrEmpty("Players");
-
+            // ValueInputList 是 NBT 子标签的懒视图，没有 size()——只能迭代计数。
             declared = countChildren(list) + countChildren(players);
             EntityType.loadEntitiesRecursive(list, p.level, EntitySpawnReason.LOAD).forEach(loaded::add);
             Minecraft mc = Minecraft.getInstance();
@@ -374,6 +374,10 @@ public final class StpClientState {
                     p.dimension.identifier(), declared, p.injectedEntities.size());
             return;
         }
+        // ===== 换血位置继承：清场前先记住旧实体 =====
+        Map<UUID, Entity> oldByUuid = new HashMap<>();
+        for (Entity old : p.injectedEntities) oldByUuid.put(old.getUUID(), old);
+
         int added = 0;
         for (Entity e : p.injectedEntities) {
             try {
@@ -383,6 +387,10 @@ public final class StpClientState {
         p.injectedEntities.clear();
         for (Entity e : loaded) {
             try {
+                Entity old = oldByUuid.get(e.getUUID());
+                if (old != null) {
+                    e.snapTo(old.position(), old.getYRot(), old.getXRot());
+                }
                 registerWithPassengers(p.level, p.injectedEntities, e);
                 added++;
             } catch (Throwable t) {
@@ -397,6 +405,7 @@ public final class StpClientState {
         }
         p.lastAppliedEntityCount = added;
         p.chunkRevision++;
+        // 回放快照落地前积压的增量（applyEntityDelta 的 null 分支存的）
         if (!p.pendingDelta.isEmpty()) {
             int replayed = 0;
             for (StpPackets.StpEntityDeltaS2C.Entry en : p.pendingDelta.values()) {
