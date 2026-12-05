@@ -111,6 +111,9 @@ public final class StpClientState {
         /** 注入的快照实体：门户烘焙与增量查找的权威数据源，交接/淘汰时清理。 */
         final List<Entity> injectedEntities = new ArrayList<>();
         int lastAppliedEntityCount = -1;
+        /** 对侧天气强度快照（0=晴，1=暴雨）。prepare 重发时刷新；
+         *  drawWeather 首行判 0 跳过——未同步/晴天零开销。 */
+        volatile float rainStrength;
 
         Prepared(UUID sessionId, ResourceKey<Level> dimension, ResourceKey<DimensionType> dimensionType, ClientLevel level, ClientLevel.ClientLevelData levelData) {
             this.sessionId = sessionId;
@@ -185,6 +188,7 @@ public final class StpClientState {
             // level 可复用，时间快照必须刷新；touch 是 P1 修复的核心——
             // 服务端还在周期同步 = 数据在用，绝不能让 30s 过期把它重建掉
             current.dayTime = payload.dayTime();
+            current.rainStrength = payload.rainStrength();
             current.touch();
             StpConfig.debug("prepare: reusing prepared level for {}", payload.dimensionId());
         } else {
@@ -216,6 +220,7 @@ public final class StpClientState {
             ClientLevel level = new ClientLevel(conn, levelData, dim, holderOpt.get(), chunkRadius, simDist, mc.levelExtractor, false, payload.biomeZoomSeed(), payload.seaLevel());
             Prepared p = new Prepared(payload.sessionId(), dim, dimTypeKey, level, levelData);
             p.dayTime = payload.dayTime();
+            p.rainStrength = payload.rainStrength();
             POOL.put(dim, p);
             // ===== 本轮改动：evictIfNeeded() 已删——池无容量上限，回收全权
             // 交给 tick() 开头的 30s 保鲜过期清扫 =====

@@ -205,7 +205,8 @@ public final class StpManager {
                 target.getSeaLevel(),
                 enterNow,
                 preloadRadiusChunks,
-                target.getOverworldClockTime()
+                target.getOverworldClockTime(),
+                target.getRainLevel(1.0F)
         ));
     }
 

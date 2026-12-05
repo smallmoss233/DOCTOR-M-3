@@ -7,7 +7,6 @@ import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -28,13 +27,20 @@ public final class StpPackets {
     }
 
     /**
-     * 服务端 → 客户端：准备进入目标维度。8 字段超出 composite 上限，手写 codec。
+     * 服务端 → 客户端：准备进入目标维度。9 字段超出 composite 上限，手写 codec。
      *
      * <p><b>dayTime</b>：构造时刻<b>目标维度</b>的 tick 快照，-1 = 未同步。
      * lightmap 全局唯一、由玩家所在维度驱动——玩家站在 fixed_time 内饰里主
      * lightmap 恒正午，对侧天光恒亮；客户端拿它自行算昼夜压暗
      * （PortalViewManager.computeSkyFactor）。内饰 hasSkyLight=false，
      * 客户端直接短路不消费此值。
+     *
+     * <p><b>rainStrength</b>（本轮改动）：目标维度降雨强度，0=晴、1=暴雨。
+     * 传服务端 {@code getRainLevel(1.0F)} <b>原值</b>而不是 isRaining 布尔——
+     * rainLevel 自带 ~30s 淡入淡出，prepare 每 SYNC_INTERVAL 重发，天气同步
+     * 免费搭车、零新增包，门里的雨跟着服务端渐显渐隐而不是瞬间开关。
+     * 影世界没有天气包通道（ClientboundGameEventPacket 绑死主世界连接），
+     * 这是天气进门的唯一自有链。雪/雷暴 v2。
      */
     public record StpPrepareS2C(
             UUID sessionId,
@@ -44,7 +50,8 @@ public final class StpPackets {
             int seaLevel,
             boolean enterNow,
             int preloadRadiusChunks,
-            long dayTime
+            long dayTime,
+            float rainStrength
     ) implements CustomPacketPayload {
         public static final StreamCodec<RegistryFriendlyByteBuf, StpPrepareS2C> STREAM_CODEC = new StreamCodec<>() {
             @Override
@@ -57,7 +64,8 @@ public final class StpPackets {
                         buf.readVarInt(),
                         buf.readBoolean(),
                         buf.readVarInt(),
-                        buf.readVarLong()
+                        buf.readVarLong(),
+                        buf.readFloat()
                 );
             }
 
@@ -71,9 +79,9 @@ public final class StpPackets {
                 buf.writeBoolean(v.enterNow());
                 buf.writeVarInt(v.preloadRadiusChunks());
                 buf.writeVarLong(v.dayTime());
+                buf.writeFloat(v.rainStrength());
             }
         };
-
         @Override
         public Type<? extends CustomPacketPayload> type() {
             return PREPARE_S2C;
@@ -86,12 +94,14 @@ public final class StpPackets {
             int chunkZ
     ) implements CustomPacketPayload {
         public static final StreamCodec<RegistryFriendlyByteBuf, StpChunkRequestC2S> STREAM_CODEC = StreamCodec.composite(
-                Identifier.STREAM_CODEC, StpChunkRequestC2S::dimensionId,
-                ByteBufCodecs.VAR_INT, StpChunkRequestC2S::chunkX,
-                ByteBufCodecs.VAR_INT, StpChunkRequestC2S::chunkZ,
+                Identifier.STREAM_CODEC,
+                StpChunkRequestC2S::dimensionId,
+                ByteBufCodecs.VAR_INT,
+                StpChunkRequestC2S::chunkX,
+                ByteBufCodecs.VAR_INT,
+                StpChunkRequestC2S::chunkZ,
                 StpChunkRequestC2S::new
         );
-
         @Override
         public Type<? extends CustomPacketPayload> type() {
             return CHUNK_REQUEST_C2S;
@@ -105,13 +115,16 @@ public final class StpPackets {
             byte[] packetData
     ) implements CustomPacketPayload {
         public static final StreamCodec<RegistryFriendlyByteBuf, StpChunkS2C> STREAM_CODEC = StreamCodec.composite(
-                Identifier.STREAM_CODEC, StpChunkS2C::dimensionId,
-                ByteBufCodecs.VAR_INT, StpChunkS2C::chunkX,
-                ByteBufCodecs.VAR_INT, StpChunkS2C::chunkZ,
-                ByteBufCodecs.BYTE_ARRAY, StpChunkS2C::packetData,
+                Identifier.STREAM_CODEC,
+                StpChunkS2C::dimensionId,
+                ByteBufCodecs.VAR_INT,
+                StpChunkS2C::chunkX,
+                ByteBufCodecs.VAR_INT,
+                StpChunkS2C::chunkZ,
+                ByteBufCodecs.BYTE_ARRAY,
+                StpChunkS2C::packetData,
                 StpChunkS2C::new
         );
-
         @Override
         public Type<? extends CustomPacketPayload> type() {
             return CHUNK_S2C;
@@ -137,11 +150,12 @@ public final class StpPackets {
             byte[] nbtData
     ) implements CustomPacketPayload {
         public static final StreamCodec<RegistryFriendlyByteBuf, StpEntitiesS2C> STREAM_CODEC = StreamCodec.composite(
-                Identifier.STREAM_CODEC, StpEntitiesS2C::dimensionId,
-                ByteBufCodecs.BYTE_ARRAY, StpEntitiesS2C::nbtData,
+                Identifier.STREAM_CODEC,
+                StpEntitiesS2C::dimensionId,
+                ByteBufCodecs.BYTE_ARRAY,
+                StpEntitiesS2C::nbtData,
                 StpEntitiesS2C::new
         );
-
         @Override
         public Type<? extends CustomPacketPayload> type() {
             return ENTITIES_S2C;
@@ -163,14 +177,9 @@ public final class StpPackets {
             List<Entry> entries,
             List<UUID> gone
     ) implements CustomPacketPayload {
-
         public static final byte FLAG_SPRINT = 1;
-
         /** 单实体增量：绝对坐标 + 身体/头/俯仰 + 姿态序号 + 标志位。 */
-        public record Entry(UUID uuid, float x, float y, float z,
-                            float bodyYaw, float headYaw, float pitch,
-                            byte pose, byte flags) {}
-
+        public record Entry(UUID uuid, float x, float y, float z, float bodyYaw, float headYaw, float pitch, byte pose, byte flags) {}
         public static final StreamCodec<RegistryFriendlyByteBuf, StpEntityDeltaS2C> STREAM_CODEC = new StreamCodec<>() {
             @Override
             public StpEntityDeltaS2C decode(RegistryFriendlyByteBuf buf) {
@@ -180,9 +189,14 @@ public final class StpPackets {
                 for (int i = 0; i < n; i++) {
                     entries.add(new Entry(
                             UUIDUtil.STREAM_CODEC.decode(buf),
-                            buf.readFloat(), buf.readFloat(), buf.readFloat(),
-                            buf.readFloat(), buf.readFloat(), buf.readFloat(),
-                            buf.readByte(), buf.readByte()));
+                            buf.readFloat(),
+                            buf.readFloat(),
+                            buf.readFloat(),
+                            buf.readFloat(),
+                            buf.readFloat(),
+                            buf.readFloat(),
+                            buf.readByte(),
+                            buf.readByte()));
                 }
                 int g = buf.readVarInt();
                 List<UUID> gone = new ArrayList<>(g);
@@ -191,7 +205,6 @@ public final class StpPackets {
                 }
                 return new StpEntityDeltaS2C(dim, entries, gone);
             }
-
             @Override
             public void encode(RegistryFriendlyByteBuf buf, StpEntityDeltaS2C v) {
                 Identifier.STREAM_CODEC.encode(buf, v.dimensionId());
@@ -213,7 +226,6 @@ public final class StpPackets {
                 }
             }
         };
-
         @Override
         public Type<? extends CustomPacketPayload> type() {
             return DELTA_S2C;
