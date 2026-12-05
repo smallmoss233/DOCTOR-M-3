@@ -1,6 +1,6 @@
 package doctor_m.client;
 
-import doctor_m.client.command.BedrockDebugCommand;
+import mosslib.core.bedrock.command.BedrockDebugCommand;
 import doctor_m.client.gui.pip.GuiBedrockModelRenderer;
 import doctor_m.client.network.DMClientNetwork;
 import doctor_m.client.stp.ShadowWorldTicker;

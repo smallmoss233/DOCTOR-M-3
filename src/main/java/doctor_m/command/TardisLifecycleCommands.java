@@ -23,15 +23,15 @@ import java.util.UUID;
 /**
  * 生命周期类子命令：创建 / 传送 / 删除 / 查询 / 列表。
  *
- * <p>从 {@code TardisCommand} 拆出，与"交互类"（门、界面）和"飞行类"（目的地、
- * 油门、制动）分开维护。
+ * <p>寻址（附近 / 按 id）由 {@link TardisCommandSupport#TARDIS} 解析，
+ * 本类方法签名统一为 {@code (ctx, data)}——目标已解析好，业务只管做事。
  */
 public final class TardisLifecycleCommands {
 
     private TardisLifecycleCommands() {}
 
     // =========================================================
-    //                      创建
+    // 创建
     // =========================================================
 
     static int createTardis(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
@@ -39,19 +39,19 @@ public final class TardisLifecycleCommands {
         ServerPlayer player = source.getPlayerOrException();
         MinecraftServer server = source.getServer();
         ServerLevel level = player.level();
-
         Direction facing = player.getDirection();
+
         if (!facing.getAxis().isHorizontal()) {
             source.sendFailure(Component.translatable("doctor_m.command.tardis.create.bad_facing"));
             return 0;
         }
 
         BlockPos target = player.blockPosition().relative(facing);
-        if (!level.getBlockState(target).canBeReplaced()
-                || !level.getBlockState(target.above()).canBeReplaced()) {
+        if (!level.getBlockState(target).canBeReplaced() || !level.getBlockState(target.above()).canBeReplaced()) {
             source.sendFailure(Component.translatable("doctor_m.command.tardis.create.no_space"));
             return 0;
         }
+
         if (TardisManager.findByExterior(server, level.dimension(), target) != null) {
             source.sendFailure(Component.translatable("doctor_m.command.tardis.create.occupied"));
             return 0;
@@ -65,8 +65,7 @@ public final class TardisLifecycleCommands {
                 .setValue(AbstractTardisDoorBlock.FACING, facing)
                 .setValue(AbstractTardisDoorBlock.OPEN, false);
         level.setBlock(target, lower, 3);
-        level.setBlock(target.above(),
-                lower.setValue(AbstractTardisDoorBlock.HALF, DoubleBlockHalf.UPPER), 3);
+        level.setBlock(target.above(), lower.setValue(AbstractTardisDoorBlock.HALF, DoubleBlockHalf.UPPER), 3);
 
         if (data.interiorBuilt()) {
             TardisManager.setDoorOpen(server, data, true);
@@ -76,52 +75,39 @@ public final class TardisLifecycleCommands {
 
         UUID id = data.id();
         source.sendSuccess(
-                () -> Component.translatable("doctor_m.command.tardis.create.success", id.toString()),
-                true);
+                () -> Component.translatable("doctor_m.command.tardis.create.success", id.toString()), true);
         return 1;
     }
 
     // =========================================================
-    //                      传送
+    // 传送
     // =========================================================
 
-    static int tpNearby(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
-        return TardisCommandSupport.executeNearby(ctx, (source, player, data) -> {
-            if (!TardisManager.teleportInto(player, data)) {
-                source.sendFailure(Component.translatable("doctor_m.command.tardis.tp.fail"));
-                return 0;
-            }
-            source.sendSuccess(() -> Component.translatable(
-                    "doctor_m.command.tardis.tp.success", data.id().toString()), false);
-            return 1;
-        });
-    }
-
-    static int tpById(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
-        return TardisCommandSupport.executeById(ctx, (source, player, data) -> {
-            if (player == null || !TardisManager.teleportInto(player, data)) {
-                source.sendFailure(Component.translatable("doctor_m.command.tardis.tp.fail"));
-                return 0;
-            }
-            source.sendSuccess(() -> Component.translatable(
-                    "doctor_m.command.tardis.tp.success", data.id().toString()), false);
-            return 1;
-        });
+    /** 目标已由寻址层解析。player 可空（控制台走 id 路径）——空则失败，同旧行为。 */
+    static int tp(CommandContext<CommandSourceStack> ctx, TardisData data) {
+        CommandSourceStack source = ctx.getSource();
+        ServerPlayer player = source.getPlayer();
+        if (player == null || !TardisManager.teleportInto(player, data)) {
+            source.sendFailure(Component.translatable("doctor_m.command.tardis.tp.fail"));
+            return 0;
+        }
+        source.sendSuccess(() -> Component.translatable(
+                "doctor_m.command.tardis.tp.success", data.id().toString()), false);
+        return 1;
     }
 
     // =========================================================
-    //                      删除
+    // 删除
     // =========================================================
 
-    static int releaseById(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
-        return TardisCommandSupport.executeById(ctx, (source, player, data) -> {
-            UUID id = data.id();
-            TardisManager.delete(source.getServer(), id);
-            clearExteriorBlock(source.getServer(), data);
-            source.sendSuccess(() -> Component.translatable(
-                    "doctor_m.command.tardis.delete.success", id.toString()), true);
-            return 1;
-        });
+    static int release(CommandContext<CommandSourceStack> ctx, TardisData data) {
+        CommandSourceStack source = ctx.getSource();
+        UUID id = data.id();
+        TardisManager.delete(source.getServer(), id);
+        clearExteriorBlock(source.getServer(), data);
+        source.sendSuccess(() -> Component.translatable(
+                "doctor_m.command.tardis.delete.success", id.toString()), true);
+        return 1;
     }
 
     /** 清掉外门方块（TARDIS 记录删除后，方块不会自己消失）。 */
@@ -138,15 +124,11 @@ public final class TardisLifecycleCommands {
     }
 
     // =========================================================
-    //                      查询
+    // 查询
     // =========================================================
 
-    static int infoNearby(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
-        return TardisCommandSupport.executeNearby(ctx, (s, p, d) -> showInfo(s, d));
-    }
-
-    static int infoById(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
-        return TardisCommandSupport.executeById(ctx, (s, p, d) -> showInfo(s, d));
+    static int info(CommandContext<CommandSourceStack> ctx, TardisData data) {
+        return showInfo(ctx.getSource(), data);
     }
 
     private static int showInfo(CommandSourceStack source, TardisData data) {
