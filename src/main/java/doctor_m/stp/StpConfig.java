@@ -111,6 +111,23 @@ public final class StpConfig {
      */
     public static final int POOL_MAX_CLIENT_ENTRIES = 4;
 
+    /**
+     * 客户端每 tick 区块写入的时间上限（毫秒）。数量上限（CLIENT_APPLY_PER_TICK）
+     * 管平均速率，时间上限管单帧尖峰：区块首次写入要建空区块 + 解码光照 +
+     * section 标脏，单个可达数 ms，12 个连做就是一帧的灾难。
+     * 至少应用 2 个再检查时间，防止极端慢 chunk 把排空拖死。
+     * 服务端发送 4/tick 锚死了到达速率，时间闸不损失任何实际吞吐。
+     */
+    public static final long CLIENT_APPLY_BUDGET_MS = 6L;
+
+    /**
+     * 全量重灌节拍：每 N 轮 reconcile（6s/轮）做一次 clear + 全量 enqueue。
+     * 兜底两件事：客户端溢出丢块后的补洞、mixin 漏标（理论不存在，防御）。
+     * N=5 → 30s。与 7s 编码缓存 TTL 无冲突：全量轮间隔 30s > TTL，
+     * 必然全量重编码，频率从「每 12s 一次」降到「每 30s 一次」。
+     */
+    public static final int FULL_FLOOD_EVERY = 5;
+
     // ============================================================
     // 调试
     // ============================================================

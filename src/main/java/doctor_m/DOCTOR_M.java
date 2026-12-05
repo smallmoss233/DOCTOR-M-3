@@ -30,7 +30,7 @@ public class DOCTOR_M implements ModInitializer {
 
     @Override
     public void onInitialize() {
-        LOGGER.info("[DM] DOCTOR M3 initializing...");
+        LOGGER.info("DOCTOR M initializing...");
 
         DMBlocks.register();
         DMItems.register();
@@ -58,6 +58,8 @@ public class DOCTOR_M implements ModInitializer {
             var id = handler.getPlayer().getUUID();
             StpChunkPump.onPlayerDisconnect(id);
             StpServerState.clearPlayer(id);
+            StpShadowSync.clearPlayer(id);
+            StpTrigger.forgetPlayer(id);
         });
 
         // C2S 区块请求
@@ -67,13 +69,14 @@ public class DOCTOR_M implements ModInitializer {
                     MinecraftServer server = context.server();
                     ServerPlayer player = context.player();
                     ResourceKey<Level> dimKey = ResourceKey.create(Registries.DIMENSION, payload.dimensionId());
+                    if (!StpShadowSync.isWatchedChunk(player, dimKey, payload.chunkX(), payload.chunkZ())) return;
                     ServerLevel level = server.getLevel(dimKey);
                     if (level == null) return;
                     StpManager.sendChunk(server, player, level, new ChunkPos(payload.chunkX(), payload.chunkZ()));
                 })
         );
 
-        LOGGER.info("[DM] DOCTOR M3 initialized.");
+        LOGGER.info("DOCTOR M initialized.");
     }
 
     public static Identifier id(String path) {

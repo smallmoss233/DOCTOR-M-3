@@ -109,6 +109,27 @@ public final class StpShadowSync {
         if (set.isEmpty()) TRACKED.remove(player);
     }
 
+    /** 玩家断线：摘掉全部跟踪条目。不清则 TRACKED 永久泄漏。增量流会自愈
+     *  （pump 首行按 isTracked 清 LAST），暖机票据由 reconcileTickets 下个
+     *  泵周期自动释放（SCANNED 不含该玩家 → 全量释放）。 */
+    public static void clearPlayer(UUID playerId) {
+        TRACKED.remove(playerId);
+    }
+
+    /** C2S 区块请求的服务端闸门：只服务玩家正在跟踪、且在预载半径内的区块。
+     *  防伪造维度枚举 + 防任意坐标同步强载（DoS 向量）。半径内重复请求
+     *  会命中 7s 编码缓存，天然自限，无需再加限流。 */
+    public static boolean isWatchedChunk(ServerPlayer player, ResourceKey<Level> dim, int chunkX, int chunkZ) {
+        Map<ResourceKey<Level>, TrackedEntry> set = TRACKED.get(player.getUUID());
+        if (set == null) return false;
+        TrackedEntry e = set.get(dim);
+        if (e == null) return false;
+        int ax = e.anchor.getX() >> 4;
+        int az = e.anchor.getZ() >> 4;
+        int r = radiusFor(dim);
+        return Math.abs(chunkX - ax) <= r && Math.abs(chunkZ - az) <= r;
+    }
+
     /** 锚点更新（同维度换锚，如玩家挪到另一扇同侧门）：只换锚点不重建条目。 */
     public static void updateAnchor(UUID player, ResourceKey<Level> dim, BlockPos anchor) {
         TrackedEntry e = TRACKED.get(player) == null ? null : TRACKED.get(player).get(dim);
@@ -124,22 +145,27 @@ public final class StpShadowSync {
     private static void syncEntry(MinecraftServer server, ServerPlayer player, TrackedEntry entry) {
         // 玩家在该维度 = 这是"真实世界"不是影世界，跳过（原方向过滤的自然推广）
         if (player.level().dimension().equals(entry.dimension)) return;
-
         StpManager.sendPrepare(server, player, entry.sessionId, entry.dimension, false, 0);
-
         boolean chunkTurn = clock % (SYNC_INTERVAL_TICKS * CHUNK_REFRESH_EVERY) == 0;
         boolean entityTurn = clock % (SYNC_INTERVAL_TICKS * ENTITY_REFRESH_EVERY) == 0;
         if (!chunkTurn && !entityTurn) return;
         ServerLevel level = server.getLevel(entry.dimension);
         if (level == null) return;
         BlockPos anchor = entry.anchor;
+        // ===== 增量重灌 =====
         if (chunkTurn) {
-            StpChunkPump.enqueueRadius(player, level,
-                    anchor.getX(), anchor.getZ(), radiusFor(entry.dimension));
+            int chunkRound = clock / (SYNC_INTERVAL_TICKS * CHUNK_REFRESH_EVERY);
+            boolean fullFlood = chunkRound % StpConfig.FULL_FLOOD_EVERY == 0;
+            if (fullFlood) {
+                StpChunkPump.clear(player.getUUID(), entry.dimension);
+                StpChunkPump.enqueueRadius(player, level, anchor.getX(), anchor.getZ(), radiusFor(entry.dimension));
+                StpChunkPump.markSwept(player.getUUID(), entry.dimension);
+            } else {
+                StpChunkPump.enqueueDirty(player, level, anchor.getX(), anchor.getZ(), radiusFor(entry.dimension));
+            }
         }
         if (entityTurn) {
-            StpManager.requestEntitySnapshot(server, level,
-                    anchor.getX(), anchor.getZ(), player);
+            StpManager.requestEntitySnapshot(server, level, anchor.getX(), anchor.getZ(), player);
         }
     }
 

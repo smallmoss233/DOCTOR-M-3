@@ -83,6 +83,12 @@ public final class StpTrigger {
         }
     }
 
+    /** 玩家断线：清 WORLD_PRELOADED。不清则重连后 add 返回 false，
+     *  站在内饰门旁预载永远不再触发（得走远再回来才自愈）。 */
+    public static void forgetPlayer(UUID playerId) {
+        WORLD_PRELOADED.remove(playerId);
+    }
+
     private static void ensureExteriorIndex(MinecraftServer server) {
         long tick = server.getTickCount();
         if (tick == indexTick) return;
