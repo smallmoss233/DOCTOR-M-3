@@ -6,7 +6,7 @@ import doctor_m.block.entity.TardisDoorBlockEntity;
 import doctor_m.register.DMBlocks;
 import doctor_m.tardis.TardisManager;
 import doctor_m.tardis.data.TardisData;
-import mosslib.core.dimension.DimensionTemplate;
+import doctor_m.tardis.dimension.TardisDimensions;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.MinecraftServer;
@@ -156,7 +156,7 @@ public final class TardisDoorManager {
                 be.setExterior(true);
                 // 外门的对端是内门：锚点 + 对端维度（本塔迪斯的内饰维度）
                 be.setCounterpart(data.interiorPos(), data.interiorFacing(),
-                        DimensionTemplate.dimensionIdFor(data.id()));
+                        TardisDimensions.dimensionIdFor(data.id()));
                 BlockState s = ext.getBlockState(pos);
                 if (s.getBlock() instanceof AbstractTardisDoorBlock) {
                     be.setOpen(s.getValue(AbstractTardisDoorBlock.OPEN));

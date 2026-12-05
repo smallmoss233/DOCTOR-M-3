@@ -8,6 +8,7 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.tree.LiteralCommandNode;
 import doctor_m.tardis.TardisManager;
 import doctor_m.tardis.data.TardisData;
+import doctor_m.tardis.dimension.TardisDimensions;
 import mosslib.core.dimension.DimensionDebug;
 import mosslib.core.dimension.DynamicDimensionManager;
 import mosslib.util.Text;
@@ -90,7 +91,7 @@ public final class TardisDebugCommand {
         }
         int dimCount = 0;
         for (var snap : DimensionDebug.listDynamic(server)) {
-            if (DynamicDimensionManager.delete(server, snap.key())) dimCount++;
+            if (TardisDimensions.MANAGER.delete(server, snap.key())) dimCount++;
         }
         final int ft = tardisCount;
         final int fd = dimCount;
@@ -120,7 +121,7 @@ public final class TardisDebugCommand {
         }
 
         ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, dimId);
-        ServerLevel level = DynamicDimensionManager.getOrCreate(source.getServer(), key);
+        ServerLevel level = TardisDimensions.MANAGER.getOrCreate(source.getServer(), key);
         if (level == null) {
             source.sendFailure(Component.translatable("doctor_m.command.debug.createdim.fail", dimId.toString()));
             return 0;

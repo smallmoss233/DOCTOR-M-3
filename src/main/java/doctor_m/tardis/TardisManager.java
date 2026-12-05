@@ -6,12 +6,11 @@ import doctor_m.tardis.console.control.ControlTypes;
 import doctor_m.tardis.console.control.behavior.LandingFacingBehavior;
 import doctor_m.tardis.data.TardisData;
 import doctor_m.tardis.data.TardisRegistryData;
-import doctor_m.tardis.data.TardisState;
+import doctor_m.tardis.dimension.TardisDimensions;
 import doctor_m.tardis.door.TardisDoorManager;
 import doctor_m.tardis.door.TardisTeleporter;
 import doctor_m.tardis.flight.TardisFlight;
 import doctor_m.tardis.interior.TardisInteriorManager;
-import mosslib.core.dimension.DimensionTemplate;
 import mosslib.core.dimension.DynamicDimensionManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -113,14 +112,14 @@ public final class TardisManager {
     // ================================================================
     public static ServerLevel getInteriorLevel(MinecraftServer server, TardisData data) {
         ResourceKey<Level> key = ResourceKey.create(
-                Registries.DIMENSION, DimensionTemplate.dimensionIdFor(data.id()));
+                Registries.DIMENSION, TardisDimensions.dimensionIdFor(data.id()));
         return server.getLevel(key);
     }
 
     public static ServerLevel getOrCreateInteriorLevel(MinecraftServer server, TardisData data) {
         ResourceKey<Level> key = ResourceKey.create(
-                Registries.DIMENSION, DimensionTemplate.dimensionIdFor(data.id()));
-        return DynamicDimensionManager.getOrCreate(server, key);
+                Registries.DIMENSION, TardisDimensions.dimensionIdFor(data.id()));
+        return TardisDimensions.MANAGER.getOrCreate(server, key);
     }
 
     // ================================================================
@@ -145,8 +144,8 @@ public final class TardisManager {
     public static void delete(MinecraftServer server, UUID id) {
         getRegistry(server).remove(id);
         StpServerState.clearTardis(id);
-        ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, DimensionTemplate.dimensionIdFor(id));
-        DynamicDimensionManager.delete(server, key);
+        ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, TardisDimensions.dimensionIdFor(id));
+        TardisDimensions.MANAGER.delete(server, key);
     }
 
     // ================================================================
@@ -211,10 +210,6 @@ public final class TardisManager {
             }
             if (data.state().isFlightPhase()) {
                 TardisFlight.tick(server, data);
-            }
-            if (data.state().isFlightPhase() || data.isInteriorChanging()) {
-                DynamicDimensionManager.noteIdleEnd(ResourceKey.create(
-                        Registries.DIMENSION, DimensionTemplate.dimensionIdFor(data.id())));
             }
         }
     }

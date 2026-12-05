@@ -1,7 +1,7 @@
 package doctor_m.stp;
 
 import doctor_m.tardis.TardisManager;
-import mosslib.core.dimension.DimensionTemplate;
+import doctor_m.tardis.dimension.TardisDimensions;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
@@ -83,7 +83,7 @@ public final class StpShadowSync {
     /** 进 TARDIS 预载：跟踪该 TARDIS 内饰维度（sessionId = tardisId，与旧协议一致）。 */
     public static void trackTardis(UUID player, UUID tardisId, BlockPos interiorPos) {
         ResourceKey<Level> dim = ResourceKey.create(
-                Registries.DIMENSION, DimensionTemplate.dimensionIdFor(tardisId));
+                Registries.DIMENSION, TardisDimensions.dimensionIdFor(tardisId));
         trackedOf(player).put(dim, new TrackedEntry(dim, tardisId, interiorPos));
     }
 
@@ -97,7 +97,7 @@ public final class StpShadowSync {
         Map<ResourceKey<Level>, TrackedEntry> set = TRACKED.get(player);
         if (set == null) return;
         set.remove(ResourceKey.create(
-                Registries.DIMENSION, DimensionTemplate.dimensionIdFor(tardisId)));
+                Registries.DIMENSION, TardisDimensions.dimensionIdFor(tardisId)));
         if (set.isEmpty()) TRACKED.remove(player);
     }
 

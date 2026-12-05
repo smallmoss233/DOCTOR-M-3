@@ -5,6 +5,7 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import doctor_m.tardis.TardisManager;
 import doctor_m.tardis.data.TardisData;
 import doctor_m.tardis.data.TardisState;
+import doctor_m.tardis.dimension.TardisDimensions;
 import mosslib.core.dimension.DynamicDimensionManager;
 import mosslib.util.Text;
 import net.minecraft.commands.CommandSourceStack;
@@ -109,7 +110,7 @@ public final class TardisFlightCommands {
 
         // TARDIS 动态维度可能尚未加载 —— 显式创建一次
         if (targetLevel == null && TardisManager.isTardisDimension(dimKey)) {
-            targetLevel = DynamicDimensionManager.getOrCreate(source.getServer(), dimKey);
+            targetLevel = TardisDimensions.MANAGER.getOrCreate(source.getServer(), dimKey);
         }
         if (targetLevel == null) {
             source.sendFailure(Component.translatable(

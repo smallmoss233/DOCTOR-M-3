@@ -5,8 +5,8 @@ import doctor_m.network.DMNetwork;
 import doctor_m.register.*;
 import doctor_m.stp.*;
 import doctor_m.tardis.TardisManager;
+import doctor_m.tardis.dimension.TardisDimensions;
 import doctor_m.tardis.interior.TardisInteriorManager;
-import mosslib.core.dimension.DynamicDimensionManager;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
@@ -25,12 +25,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class DOCTOR_M implements ModInitializer {
+
     public static final String MOD_ID = "doctor_m";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
     @Override
     public void onInitialize() {
-        LOGGER.info("DOCTOR M initializing...");
+        LOGGER.info("[DM] DOCTOR M initializing...");
 
         DMBlocks.register();
         DMItems.register();
@@ -41,14 +42,13 @@ public class DOCTOR_M implements ModInitializer {
         DMEntityTypes.register();
 
         // 生命周期
-        ServerLifecycleEvents.SERVER_STARTED.register(server -> DynamicDimensionManager.loadAll(server));
-        ServerTickEvents.END_SERVER_TICK.register(DynamicDimensionManager::tick);
         ServerTickEvents.END_SERVER_TICK.register(TardisManager::tickAll);
         ServerTickEvents.END_SERVER_TICK.register(TardisInteriorManager::tickClearInterior);
 
+        TardisDimensions.init();
+
         // 命令
-        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
-                TardisCommand.register(dispatcher));
+        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> TardisCommand.register(dispatcher));
 
         StpPackets.register();
         ServerTickEvents.END_SERVER_TICK.register(StpTrigger::tick);
@@ -76,7 +76,7 @@ public class DOCTOR_M implements ModInitializer {
                 })
         );
 
-        LOGGER.info("DOCTOR M initialized.");
+        LOGGER.info("[DM] DOCTOR M initialized.");
     }
 
     public static Identifier id(String path) {

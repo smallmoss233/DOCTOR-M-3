@@ -1,9 +1,9 @@
 package doctor_m.stp;
 
 import doctor_m.tardis.data.TardisData;
+import doctor_m.tardis.dimension.TardisDimensions;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
-import mosslib.core.dimension.DimensionTemplate;
 import mosslib.core.dimension.DynamicDimensionManager;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
@@ -77,8 +77,8 @@ public final class StpManager {
         // 多门：每台 TARDIS 一条跟踪条目，互不覆盖。
         StpShadowSync.trackTardis(playerId, data.id(), data.interiorPos());
         ResourceKey<Level> key = ResourceKey.create(
-                Registries.DIMENSION, DimensionTemplate.dimensionIdFor(data.id()));
-        ServerLevel level = DynamicDimensionManager.getOrCreate(server, key);
+                Registries.DIMENSION, TardisDimensions.dimensionIdFor(data.id()));
+        ServerLevel level = TardisDimensions.MANAGER.getOrCreate(server, key);
         sendPrepare(server, player, data.id(), key, false, StpConfig.TARDIS_PRELOAD_RADIUS);
         if (level != null && data.interiorPos() != null) {
             BlockPos interior = data.interiorPos();
@@ -126,7 +126,7 @@ public final class StpManager {
     static void sendPrepare(MinecraftServer server, ServerPlayer player, UUID sessionId, ResourceKey<Level> targetDim, boolean enterNow, int preloadRadiusChunks) {
         ServerLevel target = server.getLevel(targetDim);
         if (target == null) {
-            target = DynamicDimensionManager.getOrCreate(server, targetDim);
+            target = TardisDimensions.MANAGER.getOrCreate(server, targetDim);
             if (target == null) return;
         }
         ResourceKey<DimensionType> dimTypeKey = target.dimensionTypeRegistration().unwrapKey().orElse(null);
