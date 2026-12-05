@@ -58,9 +58,13 @@ import java.util.zip.CRC32;
  * 需求集合 = 玩家附近所有门各自"对侧维度"的并集 − 玩家所在维度
  * </pre>
  *
+ * ===== 本轮改动：池无上限 =====
  * 服务端（StpTrigger + StpShadowSync）为每个对侧维度独立发流；客户端池里每个
- * 维度一条 {@link Prepared}。同维度天然合并（键去重），容量上限见
- * {@link StpConfig#POOL_MAX_CLIENT_ENTRIES}，超限淘汰最久未保鲜的条目。
+ * 维度一条 {@link Prepared}。同维度天然合并（键去重）。池<b>无容量上限</b>：
+ * 唯一回收入口是 30s 保鲜过期（{@link StpConfig#PREPARE_TIMEOUT_MS}，每 tick
+ * 开头清扫）。旧版 LRU 容量驱逐已删——它与跟踪集（只受半径约束）互搏：池满
+ * 驱逐的维度仍在跟踪集里，≤2s 后被 prepare 重建，驱逐/重建乒乓；条目已随
+ * radius 6→3 瘦身 ÷3.4，上限的内存理由不复存在。
  *
  * <h2>保鲜与淘汰</h2>
  * {@code lastTouchMs} 是唯一过期时钟，touch 点：prepare 重发（服务端仍在周期
@@ -78,7 +82,9 @@ import java.util.zip.CRC32;
  * 清池，转身看回门立即有数据。
  */
 public final class StpClientState {
+
     private static final Logger LOGGER = LoggerFactory.getLogger("doctor_m/STP");
+
     private StpClientState() {}
 
     // ============================================================
@@ -95,8 +101,8 @@ public final class StpClientState {
         /** 保鲜时钟：最后一次 touch 的毫秒时刻。touch 点见类头。 */
         volatile long lastTouchMs;
         /** 本条目区块版本号：区块写入 / 光照泵排空时自增，驱动门户网格重烘。
-         *  注意：实体换血【不】bump（见 applyEntitySnapshot）——实体是活体层，
-         *  不进网格。 */
+         * 注意：实体换血【不】bump（见 applyEntitySnapshot）——实体是活体层，
+         * 不进网格。 */
         volatile int chunkRevision;
         /** 光照引擎尚有积压时置位；排空那一刻翻回 false 并 bump 一次 revision。 */
         volatile boolean lightPumpDirty;
@@ -114,6 +120,7 @@ public final class StpClientState {
             this.levelData = levelData;
             this.lastTouchMs = System.currentTimeMillis();
         }
+
         void touch() { this.lastTouchMs = System.currentTimeMillis(); }
         boolean isExpired(long nowMs) { return nowMs - lastTouchMs > StpConfig.PREPARE_TIMEOUT_MS; }
 
@@ -151,11 +158,11 @@ public final class StpClientState {
         return p == null ? 0 : p.chunkRevision;
     }
 
-    // ===== 本轮改动（修法7）：免拷贝 =====
+    // ===== 免拷贝 =====
     /** 指定维度已注入实体快照（门户活体层数据源，per 条目）。
-     *  直接返回内部列表：渲染端每帧每门调一次，旧版每次 List.copyOf 纯增
-     *  分配压力。调用方只读；增删只发生在主线程 tick（applyEntitySnapshot /
-     *  applyEntityDelta），与渲染同线程，无并发。 */
+     * 直接返回内部列表：渲染端每帧每门调一次，旧版每次 List.copyOf 纯增
+     * 分配压力。调用方只读；增删只发生在主线程 tick（applyEntitySnapshot /
+     * applyEntityDelta），与渲染同线程，无并发。 */
     public static List<Entity> injectedEntitiesFor(Identifier dimensionId) {
         Prepared p = POOL.get(keyOf(dimensionId));
         return p == null ? List.of() : p.injectedEntities;
@@ -210,7 +217,8 @@ public final class StpClientState {
             Prepared p = new Prepared(payload.sessionId(), dim, dimTypeKey, level, levelData);
             p.dayTime = payload.dayTime();
             POOL.put(dim, p);
-            evictIfNeeded();
+            // ===== 本轮改动：evictIfNeeded() 已删——池无容量上限，回收全权
+            // 交给 tick() 开头的 30s 保鲜过期清扫 =====
             StpConfig.debug("prebuilt ClientLevel for {} (chunkRadius={}, simDist={}, dayTime={})", payload.dimensionId(), chunkRadius, simDist, p.dayTime);
             return true;
         } catch (Throwable t) {
@@ -219,23 +227,12 @@ public final class StpClientState {
         }
     }
 
-    /** 池超限：淘汰最久未保鲜的条目（刚进入的条目不会被选中）。 */
-    private static void evictIfNeeded() {
-        while (POOL.size() > StpConfig.POOL_MAX_CLIENT_ENTRIES) {
-            Prepared oldest = null;
-            for (Prepared p : POOL.values()) {
-                if (oldest == null || p.lastTouchMs < oldest.lastTouchMs) oldest = p;
-            }
-            if (oldest == null) return;
-            StpConfig.debug("pool overflow: evicting {}", oldest.dimension.identifier());
-            disposePrepared(oldest);
-        }
-    }
-
     private static void disposePrepared(Prepared p) {
         POOL.remove(p.dimension, p);
         for (Entity e : p.injectedEntities) {
-            try { p.level.removeEntity(e.getId(), Entity.RemovalReason.DISCARDED); } catch (Throwable ignored) {}
+            try {
+                p.level.removeEntity(e.getId(), Entity.RemovalReason.DISCARDED);
+            } catch (Throwable ignored) {}
         }
         p.injectedEntities.clear();
     }
@@ -247,7 +244,7 @@ public final class StpClientState {
     private record PendingChunk(int x, int z, ResourceKey<Level> dim, ClientboundLevelChunkPacketData data, ClientboundLightUpdatePacketData light) {}
     private static final ConcurrentLinkedQueue<PendingChunk> PENDING = new ConcurrentLinkedQueue<>();
 
-    // ===== 本轮改动（修法3）：CRC 登记挪到溢出检查之后 + 溢出撤销指纹 =====
+    // ===== CRC 登记挪到溢出检查之后 + 溢出撤销指纹 =====
     /**
      * 网络线程/主线程（见 P8）调用：解码区块包并排队。CRC 指纹记在目标条目上，
      * 影世界周期重灌时未变区块在此拦截，不排队、不 bump 该条目的 revision。
@@ -342,18 +339,21 @@ public final class StpClientState {
             StpConfig.warn("entity snapshot BUILD failed, keeping {} entities: {}", p.injectedEntities.size(), t.toString());
             return;
         }
+
         // ===== Bug 4 闸门：声明的实体一个都没建出来 → 构建链路出问题 =====
         if (loaded.isEmpty() && declared > 0) {
-            StpConfig.warn("entity snapshot for {} decoded {} but built 0; keeping {} existing",
-                    p.dimension.identifier(), declared, p.injectedEntities.size());
+            StpConfig.warn("entity snapshot for {} decoded {} but built 0; keeping {} existing", p.dimension.identifier(), declared, p.injectedEntities.size());
             return;
         }
+
         // ===== 换血位置继承：清场前先记住旧实体 =====
         Map<UUID, Entity> oldByUuid = new HashMap<>();
         for (Entity old : p.injectedEntities) oldByUuid.put(old.getUUID(), old);
         int added = 0;
         for (Entity e : p.injectedEntities) {
-            try { p.level.removeEntity(e.getId(), Entity.RemovalReason.DISCARDED); } catch (Throwable ignored) {}
+            try {
+                p.level.removeEntity(e.getId(), Entity.RemovalReason.DISCARDED);
+            } catch (Throwable ignored) {}
         }
         p.injectedEntities.clear();
         for (Entity e : loaded) {
@@ -368,18 +368,18 @@ public final class StpClientState {
                 StpConfig.warn("registering snapshot entity {} failed: {}", e.getType(), t.toString());
             }
         }
-        StpConfig.debug("snapshot swap {}: built={} added={} injected={}",
-                p.dimension.identifier(), loaded.size(), added, p.injectedEntities.size());
+        StpConfig.debug("snapshot swap {}: built={} added={} injected={}", p.dimension.identifier(), loaded.size(), added, p.injectedEntities.size());
         if (added == 0 && !loaded.isEmpty()) {
-            StpConfig.warn("snapshot swap {}: built {} but injected 0 — addEntity path suspect",
-                    p.dimension.identifier(), loaded.size());
+            StpConfig.warn("snapshot swap {}: built {} but injected 0 — addEntity path suspect", p.dimension.identifier(), loaded.size());
         }
         p.lastAppliedEntityCount = added;
-        // ===== 本轮改动（修法2）：换血不再 bump revision =====
+
+        // ===== 换血不再 bump revision =====
         // 实体换血不影响网格：PortalMesher 只烘方块 + 方块实体，实体是每帧
         // 从 injectedEntities 提取的活体层。旧版这里 chunkRevision++ →
         // 每 10s 一次全量重烘（33³ mesh + VBO 重传 + holeRevision 连锁重建
         // mask），纯浪费。区块写入 / 光照排空路径的 revision 自增保持不变。
+
         // 回放快照落地前积压的增量（applyEntityDelta 的 null 分支存的）
         if (!p.pendingDelta.isEmpty()) {
             int replayed = 0;
@@ -436,7 +436,7 @@ public final class StpClientState {
         PENDING_DELTAS.add(new PendingDelta(target.dimension, payload));
     }
 
-    // ===== 本轮改动（修法7）：一次 uuid 索引替代逐条线性扫 =====
+    // ===== 一次 uuid 索引替代逐条线性扫 =====
     private static void applyEntityDelta(Prepared p, StpPackets.StpEntityDeltaS2C payload) {
         // 旧版每条增量线性扫 injectedEntities（100 实体 × 50 动条目 =
         // 每包每流 5000 次 uuid 比较）。建一次索引，O(1) 查找。
@@ -525,15 +525,21 @@ public final class StpClientState {
     // ============================================================
     /** 每 tick 限量写入区块 + 注入实体 + 应用增量 + 泵送光照（全部按条目归属）。 */
     public static void tick() {
-        if (PENDING.isEmpty() && PENDING_ENTITIES.isEmpty() && PENDING_DELTAS.isEmpty() && !anyLightPumpDirty()) return;
+        // ===== 本轮改动：过期清扫提到早退之前（删容量上限的配套，必须）=====
+        // 上限已删，30s 保鲜过期是池的唯一回收器。旧序里清扫排在「有活干」
+        // 判定之后：玩家走远 → 流停 → 队列排空 → tick 每次从早退行返回，
+        // 过期条目没人收，内存滞留到下一次有流到来。清扫 O(池大小)、
+        // 空池零成本，放最前面。
         long now = System.currentTimeMillis();
-        // 过期条目淘汰（无人保鲜超时）
         for (Prepared p : POOL.values()) {
             if (p.isExpired(now)) {
                 StpConfig.debug("prepared level for {} expired, discarded", p.dimension.identifier());
                 disposePrepared(p);
             }
         }
+
+        if (PENDING.isEmpty() && PENDING_ENTITIES.isEmpty() && PENDING_DELTAS.isEmpty() && !anyLightPumpDirty()) return;
+
         int budget = StpConfig.CLIENT_APPLY_PER_TICK;
         if (budget > 0 && !PENDING.isEmpty()) {
             // 锚点优先排序：穿门转头场景锚点 3×3 不排在 289 个包的中段
@@ -544,11 +550,11 @@ public final class StpClientState {
                 // List.sort 是稳定排序：距离相同的保持 FIFO 相对序
                 batch.sort(Comparator.comparingDouble(StpClientState::priorityDistance));
             }
-            // ===== 本轮改动（修法1）：时间闸 =====
+            // ===== 时间闸 =====
             // 数量上限管平均速率，时间上限管单帧尖峰（区块首次写入 =
             // 建空区块 + 解码光照 + section 标脏，单个可达数 ms）。
-            // 至少应用 2 个再查时间，防止极端慢块拖死排空；服务端 4/tick
-            // 锚死了到达速率，时间闸不损失任何实际吞吐。
+            // 至少应用 2 个再查时间，防止极端慢块拖死排空；到达速率由
+            // PLAYER_SEND_BUDGET_PER_TICK 锚死，时间闸不损失任何实际吞吐。
             long deadline = System.nanoTime() + StpConfig.CLIENT_APPLY_BUDGET_MS * 1_000_000L;
             int applied = 0;
             int i = 0;
@@ -678,7 +684,9 @@ public final class StpClientState {
             return null;
         }
         for (Entity e : p.injectedEntities) {
-            try { p.level.removeEntity(e.getId(), Entity.RemovalReason.DISCARDED); } catch (Throwable ignored) {}
+            try {
+                p.level.removeEntity(e.getId(), Entity.RemovalReason.DISCARDED);
+            } catch (Throwable ignored) {}
         }
         p.injectedEntities.clear();
         POOL.remove(requestedDimension, p);

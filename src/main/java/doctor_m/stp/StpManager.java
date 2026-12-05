@@ -60,7 +60,7 @@ public final class StpManager {
     // ===== 本轮改动（修法5）：容量 256→512 =====
     // 容量必须容下世界侧全半径 289：旧值 256 半路触发 clear() 把刚编码的
     // 全核掉，二次流再全量重编码。512 容下 289 + 并发第二条流。
-    private static final int CHUNK_CACHE_MAX = 512;
+    private static final int CHUNK_CACHE_MAX = 1024;
 
     // ============ 实体快照 ============
     /**
@@ -89,14 +89,80 @@ public final class StpManager {
 
     public static void releasePreload(MinecraftServer server, ServerPlayer player, TardisData data) {
         StpServerState.removePreloaded(player.getUUID(), data.id());
-        // 影世界：玩家离开该 TARDIS 外门区域，只摘它这一条跟踪（别的门不受影响）。
         StpShadowSync.untrackTardis(player.getUUID(), data.id());
+        ResourceKey<Level> dimKey = ResourceKey.create(
+                Registries.DIMENSION, TardisDimensions.dimensionIdFor(data.id()));
+        StpChunkPump.clear(player.getUUID(), dimKey);
+        PENDING_SNAPSHOTS.removeIf(p -> p.player == player && p.dim().equals(dimKey));
     }
 
     public static void notifyEntering(ServerPlayer player, UUID sessionId, ResourceKey<Level> targetDim) {
         MinecraftServer server = player.level().getServer();
         if (server == null) return;
         sendPrepare(server, player, sessionId, targetDim, true, 0);
+    }
+
+    // =========================================================
+    // 实体快照泵：END_SERVER_TICK
+    // =========================================================
+
+    /** 快照时钟：每 server tick +1，dueTick 的基准。 */
+    private static int snapshotClock = 0;
+
+    /**
+     * 待发实体快照泵。两条阶段：
+     * <ul>
+     *   <li><b>暖机</b>（{@code dueTick < 0}）：分批同步 getChunk 把实体所在区块
+     *       提前拉活，避免快照收集时一次性同步加载（旧版 16 连载卡顿的正主）。
+     *       暖机受<b>全服</b>预算 {@link PendingSnapshot#WARMUP_TOTAL_PER_TICK} 约束——
+     *       是「全服每 tick」不是「每条每 tick」，20 门同开不再叠成 80 次/tick。</li>
+     *   <li><b>快照</b>（{@code dueTick >= 0}）：到期 + 该流区块排空后收集发送。</li>
+     * </ul>
+     */
+    static void endServerTick(MinecraftServer server) {
+        snapshotClock++;
+        if (PENDING_SNAPSHOTS.isEmpty()) return;
+
+        // 暖机预算是「全服每 tick」不是「每条每 tick」：20 门同时触发时
+        // 旧逻辑 = 20 条 × 4 = 80 次同步 getChunk/tick —— 首接近最强尖峰源。
+        // 全局 8/tick：500 个暖机块 ≈ 3s 铺完；快照本来就按「区块排空」门控，
+        // 晚几 tick 收集零损失。单门行为不变（min(8, 4) = 4）。
+        int warmupBudget = PendingSnapshot.WARMUP_TOTAL_PER_TICK;
+
+        for (Iterator<PendingSnapshot> it = PENDING_SNAPSHOTS.iterator(); it.hasNext(); ) {
+            PendingSnapshot p = it.next();
+
+            // 断线（或重连换实例）直接丢弃，不发死人包
+            if (server.getPlayerList().getPlayer(p.player.getUUID()) != p.player) {
+                it.remove();
+                continue;
+            }
+
+            // ---------- 阶段一：暖机（预算闸只管这里）----------
+            if (p.dueTick < 0) {
+                if (warmupBudget <= 0) continue;   // 本 tick 预算已尽，下 tick 再轮到
+                int n = Math.min(warmupBudget, PendingSnapshot.WARMUP_PER_TICK);
+                try {
+                    if (p.advance(n)) {
+                        p.dueTick = snapshotClock + 2;   // 铺完 +2 tick 再收集
+                    }
+                    warmupBudget -= n;
+                } catch (Throwable t) {
+                    StpConfig.warn("snapshot chunk warmup failed: {}", t.toString());
+                    it.remove();
+                }
+                continue;
+            }
+
+            // ---------- 阶段二：到期收集（原文行为，逐字）----------
+            if (p.dueTick > snapshotClock) continue;
+            it.remove();
+            try {
+                sendEntitySnapshot(p.player, p.level, p.centerX, p.centerZ);
+            } catch (Throwable t) {
+                StpConfig.warn("delayed entity snapshot failed: {}", t.toString());
+            }
+        }
     }
 
     // ============ 出 TARDIS ============
@@ -228,6 +294,11 @@ public final class StpManager {
         /** 每 tick 至多强载的区块数，与 {@link StpConfig#CHUNK_SEND_PER_TICK} 对齐。 */
         static final int WARMUP_PER_TICK = 4;
 
+        /** 全服每 tick 暖机总预算（跨全部待发快照分摊）。单条上限仍为
+         *  WARMUP_PER_TICK；总闸防多门并发把同步 getChunk 堆成单拍尖峰。
+         *  单门时 min(8, 4) = 4，与旧版行为完全一致。 */
+        static final int WARMUP_TOTAL_PER_TICK = 8;
+
         final ServerPlayer player;
         final ServerLevel level;
         final int centerX, centerZ;
@@ -271,43 +342,10 @@ public final class StpManager {
 
     private static final List<PendingSnapshot> PENDING_SNAPSHOTS = new ArrayList<>();
 
-    /** 自维护 tick 计数，在 END_SERVER_TICK 处推进；不依赖 server.getTickCount。 */
-    private static int snapshotClock;
-
     static {
         StpShadowSync.register(); // 影世界维持器：与本回调共用 END_SERVER_TICK 时机
         StpDeltaStream.register(); // 实体增量流（10Hz 位置/姿态）：同线程注册
-        ServerTickEvents.END_SERVER_TICK.register(server -> {
-            snapshotClock++;
-            if (PENDING_SNAPSHOTS.isEmpty()) return;
-            for (Iterator<PendingSnapshot> it = PENDING_SNAPSHOTS.iterator(); it.hasNext(); ) {
-                PendingSnapshot p = it.next();
-                // 断线（或重连换实例）直接丢弃，不发死人包
-                if (server.getPlayerList().getPlayer(p.player.getUUID()) != p.player) {
-                    it.remove();
-                    continue;
-                }
-                if (p.dueTick < 0) {
-                    // 预热阶段：限量推进
-                    try {
-                        if (p.advance(PendingSnapshot.WARMUP_PER_TICK)) {
-                            p.dueTick = snapshotClock + 2;
-                        }
-                    } catch (Throwable t) {
-                        StpConfig.warn("snapshot chunk warmup failed: {}", t.toString());
-                        it.remove();
-                    }
-                    continue;
-                }
-                if (p.dueTick > snapshotClock) continue;
-                it.remove();
-                try {
-                    sendEntitySnapshot(p.player, p.level, p.centerX, p.centerZ);
-                } catch (Throwable t) {
-                    StpConfig.warn("delayed entity snapshot failed: {}", t.toString());
-                }
-            }
-        });
+        ServerTickEvents.END_SERVER_TICK.register(StpManager::endServerTick);
     }
 
     /**

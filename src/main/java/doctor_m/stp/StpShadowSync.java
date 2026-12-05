@@ -155,7 +155,17 @@ public final class StpShadowSync {
         // ===== 增量重灌 =====
         if (chunkTurn) {
             int chunkRound = clock / (SYNC_INTERVAL_TICKS * CHUNK_REFRESH_EVERY);
-            boolean fullFlood = chunkRound % StpConfig.FULL_FLOOD_EVERY == 0;
+            // ===== 本轮改动：全量洪泛按条目错相 =====
+            // 旧版全部门相位全 0 → 同一 tick 洪泛：20 门 = 980 块同拍入队，
+            // 泵 12/tick 均摊给 20 流 → 每流 0.6/tick，首见门 ~4s 才铺完，
+            // 且全部门一起慢。错相后任一 tick 至多 ⌈20/N⌉ 条流洪泛，泵预算
+            // 集中 → 先洪泛的门 ~13 tick 铺完，其余门错峰跟进。
+            // 相位 = (sessionId, 维度) 哈希：同一门每轮落同一相位（稳定可预期），
+            // 不同门大概率不同相位。FULL_FLOOD_EVERY 语义不变：每条流仍每
+            // N 轮恰好洪泛一次，只是错开轮次。
+            int phase = Math.floorMod(entry.sessionId.hashCode() * 31 + entry.dimension.hashCode(),
+                    StpConfig.FULL_FLOOD_EVERY);
+            boolean fullFlood = chunkRound % StpConfig.FULL_FLOOD_EVERY == phase;
             if (fullFlood) {
                 StpChunkPump.clear(player.getUUID(), entry.dimension);
                 StpChunkPump.enqueueRadius(player, level, anchor.getX(), anchor.getZ(), radiusFor(entry.dimension));
@@ -167,6 +177,18 @@ public final class StpShadowSync {
         if (entityTurn) {
             StpManager.requestEntitySnapshot(server, level, anchor.getX(), anchor.getZ(), player);
         }
+    }
+
+    /** 维度保活查询（TardisDimensions.MANAGER.inUse 第四臂，关门保活刀）：
+     *  任一玩家仍跟踪该对侧维度 = 在用，闲置卸载不许收走。关门时 trigger
+     *  不发 releasePreload（人还在门外站着），跟踪集是唯一「还有人要看」的
+     *  真值；摘跟踪（releasePreload/untrack）后本查询自然翻 false，闲置卸载
+     *  照常。TRACKED 是 ConcurrentHashMap，values() 弱一致遍历安全。 */
+    public static boolean isDimensionWatched(ResourceKey<Level> dim) {
+        for (Map<ResourceKey<Level>, TrackedEntry> set : TRACKED.values()) {
+            if (set.containsKey(dim)) return true;
+        }
+        return false;
     }
 
     /** 重灌半径：按维度类型区分（主世界大半径 / 内饰小半径）。 */

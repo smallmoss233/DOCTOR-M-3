@@ -99,17 +99,23 @@ public final class StpConfig {
     public static final int CLIENT_APPLY_PER_TICK = 12;
 
     /**
+     * 每玩家每 tick 的区块发送总闸（跨该玩家全部流分摊）。
+     *
+     * <p>必须等于 {@link #CLIENT_APPLY_PER_TICK}：到达 ≤ 应用是
+     * 「队列永不积压」的结构保证，两数同源、同进退。
+     * 20 门展厅：不设此闸到达 = 20 流 × 4 = 80/tick，客户端 12/tick
+     * 追不上，{@link #CLIENT_QUEUE_LIMIT} 0.7s 打穿丢最旧，门洞留洞
+     * 到 30s 全量兜底。设闸后到达钉死 12/tick，队列回归纯减震。
+     * 单流仍受 {@link #CHUNK_SEND_PER_TICK} 约束，本闸只管多流叠加。
+     */
+    public static final int PLAYER_SEND_BUDGET_PER_TICK = CLIENT_APPLY_PER_TICK;
+
+
+    /**
      * 等待写入的区块队列上限。超过则丢弃最旧的 ——
      * 积压太多说明网络比主线程快得多，此时保留最新的更有价值。
      */
     public static final int CLIENT_QUEUE_LIMIT = 512;
-
-    /**
-     * 客户端预加载池容量上限（条目数 = 维度数）。
-     * 每条 ≈ 300 区块 + 实体 + 光照 + 独立 ClientLevel，内存可观；
-     * 超限按"最久未保鲜"淘汰。多门同屏常见规模是 2~3 条，4 留余量。
-     */
-    public static final int POOL_MAX_CLIENT_ENTRIES = 4;
 
     /**
      * 客户端每 tick 区块写入的时间上限（毫秒）。数量上限（CLIENT_APPLY_PER_TICK）
